@@ -1048,7 +1048,9 @@ final class DataTable
                 }
                 $line[] = $text;
             }
-            fputcsv($handle, $line, $delimiter, '"', '');
+            // PHP 8.4 起空 escape 参数已弃用；用 '"' 作为转义符遵循 RFC 4180 双引号转义，
+            // 不会像默认 '\\' 那样向用户内容注入反斜杠
+            fputcsv($handle, $line, $delimiter, '"', '"');
         }
         rewind($handle);
         $csv = (string) stream_get_contents($handle);

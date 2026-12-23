@@ -71,6 +71,9 @@ final class CSV
      */
     public function delimiter(string $delimiter): self
     {
+        if (strlen($delimiter) !== 1 || $delimiter === "\0") {
+            throw new InvalidArgumentException('CSV 分隔符必须是单个非 NUL 字符');
+        }
         $this->delimiter = $delimiter;
         return $this;
     }
@@ -83,6 +86,9 @@ final class CSV
      */
     public function enclosure(string $enclosure): self
     {
+        if (strlen($enclosure) !== 1 || $enclosure === "\0") {
+            throw new InvalidArgumentException('CSV 包围符必须是单个非 NUL 字符');
+        }
         $this->enclosure = $enclosure;
         return $this;
     }
@@ -95,6 +101,10 @@ final class CSV
      */
     public function escape(string $escape): self
     {
+        // PHP 8.4 起 fputcsv/fgetcsv 的空 escape 参数已弃用；统一要求单字节
+        if (strlen($escape) !== 1 || $escape === "\0") {
+            throw new InvalidArgumentException('CSV 转义符必须是单个非 NUL 字符');
+        }
         $this->escape = $escape;
         return $this;
     }
@@ -162,6 +172,9 @@ final class CSV
      */
     public function read(string $path): Generator
     {
+        if ($path === '' || str_contains($path, "\0")) {
+            throw new RuntimeException('CSV 文件路径非法');
+        }
         if (! is_file($path)) {
             throw new RuntimeException("CSV 文件不存在: {$path}");
         }
@@ -235,6 +248,9 @@ final class CSV
      */
     public function write(string $path, array $data): void
     {
+        if ($path === '' || str_contains($path, "\0") || is_link($path)) {
+            throw new RuntimeException('CSV 目标路径非法');
+        }
         $dir = dirname($path);
         // 末尾再判一次 is_dir()：并发下目录可能已被其他进程创建，
         // 此时 mkdir() 返回 false 并不代表失败。
@@ -262,6 +278,7 @@ final class CSV
         } finally {
             fclose($handle);
         }
+        @chmod($path, 0644);
     }
 
     /**
@@ -278,6 +295,9 @@ final class CSV
      */
     public function append(string $path, array $data): void
     {
+        if ($path === '' || str_contains($path, "\0") || is_link($path)) {
+            throw new RuntimeException('CSV 目标路径非法');
+        }
         $dir = dirname($path);
         if (! is_dir($dir) && ! mkdir($dir, 0755, true) && ! is_dir($dir)) {
             throw new RuntimeException("无法创建目录: {$dir}");

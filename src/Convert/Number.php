@@ -55,7 +55,8 @@ final class Number
      */
     public static function currency(float|int $number, int $decimals = 2, string $decimalPoint = '.', string $thousandsSeparator = ','): string
     {
-        return number_format((float) $number, $decimals, $decimalPoint, $thousandsSeparator);
+        // PHP 8.6 起 number_format() 的 decimals 越界抛 ValueError；钳制到合理范围
+        return number_format((float) $number, max(0, min(30, $decimals)), $decimalPoint, $thousandsSeparator);
     }
 
     /**
@@ -181,7 +182,7 @@ final class Number
      */
     public static function percentage(float|int $number, int $decimals = 0): string
     {
-        return number_format((float) $number * 100, $decimals) . '%';
+        return self::currency((float) $number * 100, $decimals) . '%';
     }
 
     /**

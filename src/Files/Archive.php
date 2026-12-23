@@ -33,6 +33,9 @@ class Archive
      */
     public static function open(string $file, bool $create = true): static
     {
+        if ($file === '' || str_contains($file, "\0")) {
+            throw new InvalidArgumentException('ZIP 文件路径非法');
+        }
         $instance = new static();
         $instance->zip = new ZipArchive();
         $instance->file = $file;
@@ -58,6 +61,7 @@ class Archive
             throw new InvalidArgumentException("文件不存在: {$path}");
         }
         $name = $localName ?? basename($path);
+        self::assertSafeLocalName($name);
         $this->zip->addFile($path, $name);
         return $this;
     }
@@ -71,6 +75,7 @@ class Archive
      */
     public function addString(string $localName, string $content): static
     {
+        self::assertSafeLocalName($localName);
         $this->zip->addFromString($localName, $content);
         return $this;
     }
@@ -98,6 +103,7 @@ class Archive
             $relative = substr($file->getPathname(), $baseLen);
             $relative = ltrim(str_replace(['\\', '/'], '/', $relative), '/');
             $localName = $prefix ? rtrim($prefix, '/') . '/' . $relative : $relative;
+            self::assertSafeLocalName($localName);
 
             if ($file->isDir()) {
                 $this->zip->addEmptyDir($localName);
@@ -150,12 +156,21 @@ class Archive
     /**
      * 解压整个压缩包到指定目录
      *
+     * 内置 Zip Slip 路径穿越、危险扩展名、符号链接条目与压缩包炸弹防护。
+     *
      * @param string      $destination 目标目录
      * @param string|null $password    解压密码（如有）
+     * @param array       $options     可选安全配置：
+     *                                 - deny_dangerous_ext: 拒绝脚本/可执行文件条目（默认 true）
+     *                                 - allowed_extensions: 允许的扩展名白名单（小写，不带点）
+     *                                 - max_total_size: 解压总字节上限（默认 512MB，0 表示不限制）
      * @return array 解压的文件列表
      */
-    public function extract(string $destination, ?string $password = null): array
+    public function extract(string $destination, ?string $password = null, array $options = []): array
     {
+        if ($destination === '' || str_contains($destination, "\0")) {
+            throw new InvalidArgumentException('解压目标目录非法');
+        }
         if ($password !== null) {
             // 注意：PHP ZipArchive 的 setPassword() 仅对 ZipCrypto/WinZip AES 加密有效，
             // 且 extractTo() 会按条目自动解密；若密码错误解压出的内容将是损坏的。
@@ -163,8 +178,8 @@ class Archive
             $this->zip->setPassword($password);
         }
 
-        if (!is_dir($destination)) {
-            mkdir($destination, 0755, true);
+        if (!is_dir($destination) && !@mkdir($destination, 0755, true) && !is_dir($destination)) {
+            throw new RuntimeException('无法创建解压目标目录: ' . $destination);
         }
         $baseDir = realpath($destination);
         if ($baseDir === false) {
@@ -173,52 +188,79 @@ class Archive
         $baseDir = rtrim($baseDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
 
         $files = [];
+        $denyDangerous = (bool) ($options['deny_dangerous_ext'] ?? true);
+        $allowedExt = $options['allowed_extensions'] ?? null;
+        $allowedExt = is_array($allowedExt) && $allowedExt !== []
+            ? array_map(static fn ($v): string => strtolower(ltrim((string) $v, '.')), $allowedExt)
+            : null;
+        $maxTotalSize = (int) ($options['max_total_size'] ?? 536870912);
+        $totalSize = 0;
+
         for ($i = 0; $i < $this->zip->numFiles; $i++) {
             // getNameIndex() 在读取失败时返回 false，直接参与字符串运算会触发 TypeError
             $name = $this->zip->getNameIndex($i);
             if ($name === false) {
                 throw new RuntimeException("无法读取压缩包内第 {$i} 个条目的名称");
             }
+            self::assertSafeLocalName($name);
 
-            // 防御 Zip Slip（路径穿越）攻击：逐个校验条目名，
-            // 通过“手动解析相对路径、禁止逃出根目录”的方式确保解压目标始终落在 $baseDir 内。
-            // 注意：真正落盘的是 extractTo()，它用的是压缩包里的原始条目名，
-            // 因此这里凡是无法确定为安全相对路径的条目一律拒绝，而不是“跳过校验”。
-            $resolved = [];
-            // 同时按 "/" 与 "\" 切分：Windows 下反斜杠同样是目录分隔符，
-            // 只按 "/" 切分会让 "..\..\evil.exe" 绕过校验。
-            foreach (preg_split('#[\\\\/]+#', $name) as $part) {
-                if ($part === '' || $part === '.') {
-                    continue;
-                }
-                if ($part === '..') {
-                    // 越界的 ".."（如 "../../evil.txt"）直接拒绝，而不是在根目录处钳制
-                    if ($resolved === []) {
-                        throw new RuntimeException('压缩包内含非法路径，拒绝解压以防路径穿越: ' . $name);
-                    }
-                    array_pop($resolved);
-                    continue;
-                }
-                $resolved[] = $part;
+            $stat = $this->zip->statIndex($i);
+            if ($stat !== false && isset($stat['external_attributes'])
+                && ((($stat['external_attributes'] >> 16) & 0170000) === 0120000)) {
+                throw new RuntimeException('压缩包包含符号链接条目，拒绝解压: ' . $name);
             }
-
-            // 绝对路径条目（"/etc/passwd"、"C:\windows\x.exe"）与解析后为空的条目
-            //（".."、"foo/.."）同样视为非法
-            if ($resolved === []
-                || str_starts_with($name, '/') || str_starts_with($name, '\\')
-                || preg_match('#^[A-Za-z]:#', $name) === 1) {
-                throw new RuntimeException('压缩包内含非法路径，拒绝解压以防路径穿越: ' . $name);
+            if ($denyDangerous && \zxf\Utils\Security\UploadGuard::isDangerousExtension($name)) {
+                throw new RuntimeException('压缩包包含可执行或脚本文件，拒绝解压: ' . $name);
             }
-
-            $target = $baseDir . implode(DIRECTORY_SEPARATOR, $resolved);
-            if (! str_starts_with($target, $baseDir)) {
-                throw new RuntimeException('压缩包内含非法路径，拒绝解压以防路径穿越: ' . $name);
+            $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+            if ($allowedExt !== null && $ext !== '' && !in_array($ext, $allowedExt, true)) {
+                throw new RuntimeException(sprintf('压缩包包含不允许的扩展名 "%s": "%s"', $ext, $name));
+            }
+            if ($stat !== false && isset($stat['size'])) {
+                $totalSize += (int) $stat['size'];
+                if ($maxTotalSize > 0 && $totalSize > $maxTotalSize) {
+                    throw new RuntimeException('压缩包解压后总大小超过安全上限，疑似压缩包炸弹');
+                }
             }
             $files[] = $name;
         }
 
-        $this->zip->extractTo($destination);
+        if (!$this->zip->extractTo($destination)) {
+            throw new RuntimeException('ZIP 文件解压失败: ' . $destination);
+        }
         return $files;
+    }
+
+    /**
+     * 校验压缩包条目名必须为安全的相对路径（Zip Slip 防护）
+     */
+    private static function assertSafeLocalName(string $name): void
+    {
+        // 同时按 "/" 与 "\" 切分：Windows 下反斜杠同样是目录分隔符，
+        // 只按 "/" 切分会让 "..\..\evil.exe" 绕过校验。
+        if ($name === '' || str_contains($name, "\0")
+            || str_starts_with($name, '/') || str_starts_with($name, '\\')
+            || preg_match('#^[A-Za-z]:#', $name) === 1) {
+            throw new RuntimeException('压缩包内含非法路径，拒绝处理以防路径穿越: ' . $name);
+        }
+
+        $resolved = [];
+        foreach (preg_split('#[\\\\/]+#', $name) as $part) {
+            if ($part === '' || $part === '.') {
+                continue;
+            }
+            if ($part === '..') {
+                if ($resolved === []) {
+                    throw new RuntimeException('压缩包内含非法路径，拒绝处理以防路径穿越: ' . $name);
+                }
+                array_pop($resolved);
+                continue;
+            }
+            $resolved[] = $part;
+        }
+        if ($resolved === []) {
+            throw new RuntimeException('压缩包内含非法路径，拒绝处理以防路径穿越: ' . $name);
+        }
     }
 
     /**
@@ -291,10 +333,10 @@ class Archive
      *
      * @throws RuntimeException ZIP 无法打开、条目名非法或解压失败时抛出
      */
-    public static function decompress(string $zipFile, string $destination, ?string $password = null): array
+    public static function decompress(string $zipFile, string $destination, ?string $password = null, array $options = []): array
     {
         $archive = self::open($zipFile, false);
-        $files = $archive->extract($destination, $password);
+        $files = $archive->extract($destination, $password, $options);
         $archive->close();
         return $files;
     }

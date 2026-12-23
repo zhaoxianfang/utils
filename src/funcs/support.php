@@ -773,6 +773,10 @@ if (! function_exists('u_env')) {
      */
     function u_env(string $key, mixed $default = null): mixed
     {
+        // PHP 8.6 起 getenv() 遇 NUL 字节抛 ValueError
+        if (str_contains($key, "\0")) {
+            return u_value($default);
+        }
         $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
 
         if ($value === false) {

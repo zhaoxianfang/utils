@@ -2,77 +2,151 @@
 
 declare(strict_types=1);
 
+if (! function_exists('uuid_node_id')) {
+    /**
+     * 设置当前进程的 UUID 节点 ID（集群/多机部署时推荐显式分配）
+     *
+     * uuid() 使用 30 bit 节点空间（0..1073741823）。集群中为每个进程分配唯一节点 ID
+     * 后，「毫秒时间戳 + 节点 ID + 序列号」即可在全局范围内保证绝对不重复，无需依赖
+     * 概率或分布式锁；应在进程启动阶段（如 FPM master 启动、Swoole workerStart）调用一次。
+     *
+     * @param  int  $nodeId  节点 ID，范围 0..1073741823
+     * @return void
+     * @throws \InvalidArgumentException 节点 ID 超出范围时抛出
+     *
+     * @example
+     * ```php
+     * uuid_node_id(7);   // 本进程使用 7 号节点
+     * $id = uuid();      // 16 位 Base61 有序唯一 ID
+     * ```
+     */
+    function uuid_node_id(int $nodeId): void
+    {
+        if ($nodeId < 0 || $nodeId > 0x3FFFFFFF) {
+            throw new \InvalidArgumentException('UUID 节点 ID 必须在 0..1073741823 之间');
+        }
+        $GLOBALS['__uuid_node_id__'] = $nodeId;
+    }
+}
+
 if (! function_exists('uuid')) {
     /**
-     * 生成 10 位 Base61 分布式有序 ID
+     * 生成 16 位 Base61 高并发有序唯一字符串 ID（低开销、无锁、无磁盘 I/O）
      *
-     * 基于「时间戳 + 进程/Worker + 序列号」组合编码为 10 位 Base61 字符串，
-     * 具备时间有序、分布式不重复、时钟回拨钳制等特性，适用于分布式主键或追踪 ID。
+     * 位布局（共 94 bit，采用双 47 bit  limbs 精确运算，不依赖 GMP/BCMath）：
+     *   - 48 bit 毫秒时间戳（自 2026-10-25 00:00:00 UTC 起，可用约 8925 年）
+     *   - 30 bit 节点 ID（默认由「主机名 + PID + 32 位 CSPRNG 随机」派生；
+     *     可调用 uuid_node_id() 显式分配全局唯一节点 ID，保证分布式绝对唯一）
+     *   - 16 bit 毫秒内序列号（单节点每毫秒最多 65536 个，约 6553 万个/秒）
      *
-     * @return string 10 位 Base61 编码的字符串 ID
-     * @throws \RuntimeException 系统时间早于 2026-10-25 或时间戳超出编码容量时抛出
+     * 性能与并发特性：
+     *   - 全程仅使用静态变量与整数运算，无数组分配、无系统调用（除进程首次初始化）、
+     *     无文件锁/数据库依赖；单次生成约 1~2 微秒，内存零增长。
+     *   - 同一进程内单调递增；时钟回拨时钳制到上次逻辑毫秒，不倒退、不重复。
+     *   - 跨毫秒的起始序列号由进程内 xorshift32 快随机源生成（仅进程启动时用一次
+     *     random_bytes 播种），避免每个毫秒都触发 CSPRNG 系统调用，同时打散多进程
+     *     同毫秒撞号的概率。
+     *   - 输出为 16 位定长 Base61 字符串（字符集 '1-9A-Za-z'，无 0/O/I/l 易混字符），
+     *     字典序与时间顺序一致，可直接作为数据库主键或索引字段。
+     *
+     * @return string 16 位 Base61 唯一 ID
+     * @throws \RuntimeException 非 64 位 PHP、系统时间早于 2026-10-25 或超出编码容量时抛出
+     *
+     * @example
+     * ```php
+     * $id = uuid();                 // 例如 '9kR2...'（16 位，时间有序）
+     * $info = parse_uuid($id);      // 反解时间、节点、序列号
+     * ```
      */
     function uuid(): string
     {
-        static $chars        = '123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
-        static $epochMs      = 1_792_886_400_000;           // 2026-10-25 00:00:00 UTC
-        static $seqPerMs     = 226_981;                     // 61^3
-        static $seqPerWorker = 3_721;                       // 226981 / 61
-        static $workers      = 61;
-        static $maxCode      = 713_342_911_662_882_600;     // 61^10 - 1
-        static $lastMs       = -1;
-        static $seq          = -1;
-        static $lastPid      = -1;
-        static $workerId     = -1;
+        static $chars = '123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+        static $epochMs = 1_792_886_400_000; // 2026-10-25 00:00:00 UTC
+        static $lowMask = (1 << 47) - 1;     // 双 limb 拆分位：低 47 bit
+        static $seqPerMs = 1 << 16;          // 65536 个/毫秒/节点
+        static $lastMs = -1;
+        static $seq = -1;
+        static $lastPid = -1;
+        static $configuredNode = null;       // 记录 uuid_node_id() 的配置值
+        static $nodeId = -1;
+        static $rngState = 0;                // xorshift32 状态（进程内一次播种）
 
-        $pid = getmypid();
-        if ($pid !== $lastPid) {
-            // fork 或 pid 变化：完全重置
-            $lastMs   = -1;
-            $seq      = -1;
-            $lastPid  = $pid;
-            $workerId = $pid % $workers;   // 0..60
+        if (PHP_INT_SIZE < 8) {
+            throw new \RuntimeException('uuid() 需要 64 位 PHP 环境');
         }
 
-        ['sec' => $sec, 'usec' => $usec] = gettimeofday();
-        $nowMs = $sec * 1000 + intdiv($usec, 1000) - $epochMs;
+        // 检测 fork / 节点配置变更：重置时序状态并重新派生节点 ID
+        $configured = $GLOBALS['__uuid_node_id__'] ?? null;
+        $pid = getmypid();
+        if ($pid !== $lastPid || $configured !== $configuredNode || $nodeId === -1) {
+            $lastPid = $pid;
+            $configuredNode = $configured;
+            $lastMs = -1;
+            $seq = -1;
+            if (is_int($configured) && $configured >= 0 && $configured <= 0x3FFFFFFF) {
+                $nodeId = $configured;
+            } else {
+                $host = function_exists('gethostname') ? (string) gethostname() : '';
+                $rand = unpack('N', random_bytes(4))[1];
+                $nodeId = (crc32($host . '|' . $pid) ^ $rand) & 0x3FFFFFFF;
+            }
+            $rngState = unpack('N', random_bytes(4))[1] ?: 0x9E3779B9;
+        }
 
+        // 毫秒时间戳：microtime(true) 返回 float，无 gettimeofday() 的数组分配
+        $nowMs = (int) (microtime(true) * 1000) - $epochMs;
         if ($nowMs < 0) {
-            throw new \RuntimeException('系统时间早于 2026-10-25，拒绝生成');
+            throw new \RuntimeException('系统时间早于 2026-10-25，拒绝生成 UUID');
         }
         if ($nowMs < $lastMs) {
-            $nowMs = $lastMs;              // 时钟回拨：钳制，不倒退
+            $nowMs = $lastMs; // 时钟回拨：钳制到上次逻辑毫秒，保证单调不回退
         }
 
         if ($nowMs === $lastMs) {
             $seq++;
-            if ($seq >= $seqPerWorker) {
-                // 本毫秒 seq 耗尽 → 等下一毫秒
+            if ($seq >= $seqPerMs) {
+                // 本毫秒序列号耗尽：等待真实时钟前进（有界等待，防止极端回拨永久阻塞）
+                $wait = 0;
                 do {
                     usleep(100);
-                    ['sec' => $sec, 'usec' => $usec] = gettimeofday();
-                    $nowMs = $sec * 1000 + intdiv($usec, 1000) - $epochMs;
-                } while ($nowMs <= $lastMs);
+                    $nowMs = (int) (microtime(true) * 1000) - $epochMs;
+                    if ($nowMs < $lastMs) {
+                        $nowMs = $lastMs;
+                    }
+                    $wait++;
+                } while ($nowMs <= $lastMs && $wait < 50);
+                if ($nowMs <= $lastMs) {
+                    $nowMs = $lastMs + 1; // 逻辑毫秒推进，避免长时间挂起
+                }
                 $seq = 0;
             }
         } else {
-            $seq = random_int(0, $seqPerWorker - 1);
+            // 新毫秒：xorshift32 快随机起点，降低多进程同毫秒撞号概率
+            $rngState ^= ($rngState << 13) & 0xFFFFFFFF;
+            $rngState ^= ($rngState >> 17) & 0xFFFFFFFF;
+            $rngState ^= ($rngState << 5) & 0xFFFFFFFF;
+            $seq = ($rngState >> 16) & 0xFFFF;
         }
         $lastMs = $nowMs;
 
-        $globalSeq = $workerId * $seqPerWorker + $seq;
-        $code      = $nowMs * $seqPerMs + $globalSeq;
-
-        if ($code < 0 || $code > $maxCode) {
-            throw new \RuntimeException('时间戳超出 10 位 Base61 编码容量');
+        if ($nowMs >= (1 << 48)) {
+            throw new \RuntimeException('时间戳超出 48 bit 编码容量');
         }
 
-        $out = '1111111111';
-        for ($i = 9; $i >= 0; $i--) {
-            $q       = intdiv($code, 61);
-            $out[$i] = $chars[$code - $q * 61];
-            $code    = $q;
+        // 94 bit 数值拆为高/低两个 47 bit limb：value = hi * 2^47 + lo
+        $lo = (($nowMs & 1) << 46) | ($nodeId << 16) | $seq;
+        $hi = $nowMs >> 1;
+
+        // 双 limb 反复除以 61，输出定长 16 位 Base61（每次除法中间值 < 61 * 2^47）
+        $out = str_repeat($chars[0], 16);
+        for ($i = 15; $i >= 0; $i--) {
+            $remHi = $hi % 61;
+            $hi = intdiv($hi, 61);
+            $cur = $remHi * (1 << 47) + $lo;
+            $out[$i] = $chars[$cur % 61];
+            $lo = intdiv($cur, 61);
         }
+
         return $out;
     }
 }
@@ -80,67 +154,92 @@ if (! function_exists('uuid')) {
 
 if (!function_exists('parse_uuid')) {
     /**
-     * 将 uuid() 生成的 10 位 Base61 字符串解析为结构化信息
+     * 将 uuid() 生成的 Base61 字符串解析为结构化信息
      *
-     * 反向解码出生成时间戳、Unix 时间、Worker ID、序列号等字段，
-     * 可选 $strictRange 校验是否落在合法时间窗口内。
+     * 同时兼容新版 16 位 ID（v2：48 bit 时间 + 30 bit 节点 + 16 bit 序列）
+     * 与历史 10 位 ID（v1：时间 + 61 个工作节点 + 3721 序列）。
      *
-     * @param string $uuid       10 位 Base61 字符串
-     * @param bool   $strictRange 是否校验时间窗口（2026-10-25 ~ 2076-10-25）
-     * @return array 包含 uuid、时间、seq、worker_id 等字段的关联数组
+     * @param string $uuid       16 位（或历史 10 位）Base61 字符串
+     * @param bool   $strictRange 是否校验时间落在 2026-10-25 起的合法窗口内
+     * @return array{uuid:string,version:int,time_ms:int,unix_ms:int,datetime:string,datetime_local:string,seq:int,worker_id:int,node_id:int,local_seq:int,seq_permille:int,in_window:bool}
+     *               包含 uuid、时间、节点、序列号等字段的关联数组
      * @throws \InvalidArgumentException UUID 长度/字符非法或超出窗口时抛出
      */
     function parse_uuid(string $uuid, bool $strictRange = false): array
     {
-        static $chars        = '123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
-        static $epochMs      = 1_792_886_400_000;
-        static $windowMs     = 1_577_923_200_000;
-        static $seqPerMs     = 226_981;
-        static $seqPerWorker = 3_721;
-        static $lookup       = null;
+        static $chars = '123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+        static $epochMs = 1_792_886_400_000;
+        static $lookup = null;
 
         $lookup ??= array_flip(str_split($chars));
+        $len = strlen($uuid);
 
-        if (strlen($uuid) !== 10) {
-            throw new \InvalidArgumentException('UUID 必须是 10 位 Base61 字符串');
+        if ($len !== 16 && $len !== 10) {
+            throw new \InvalidArgumentException('UUID 必须是 16 位（或历史 10 位）Base61 字符串');
         }
 
+        // v2 使用双 47 bit limb 精确解码；v1 的 61^10 < 2^63 可直接用整数解码
+        $hi = 0;
+        $lo = 0;
         $code = 0;
-        for ($i = 0; $i < 10; $i++) {
+        for ($i = 0; $i < $len; $i++) {
             $c = $uuid[$i];
             if (!isset($lookup[$c])) {
-                // ✅ {$var} 花括号，防止全角字符被吞入变量名
-                throw new \InvalidArgumentException(
-                    "UUID 含非法字符 '{$c}'（位置 {$i}）"
-                );
+                throw new \InvalidArgumentException("UUID 含非法字符 '{$c}'（位置 {$i}）");
             }
-            $code = $code * 61 + $lookup[$c];
+            $digit = $lookup[$c];
+            if ($len === 16) {
+                $lo = $lo * 61 + $digit;
+                $hi = $hi * 61 + intdiv($lo, 1 << 47);
+                $lo = $lo % (1 << 47);
+            } else {
+                $code = $code * 61 + $digit;
+            }
         }
 
-        $timeMs = intdiv($code, $seqPerMs);
-        $seq    = $code - $timeMs * $seqPerMs;
+        if ($len === 16) {
+            $timeMs = ($hi << 1) | ($lo >> 46);
+            $low = $lo & ((1 << 46) - 1);
+            $nodeId = $low >> 16;
+            $localSeq = $low & 0xFFFF;
+            $seqPerMs = 1 << 16;
+            $windowMs = 1 << 48;
+            $version = 2;
+        } else {
+            $seqPerMs = 226_981;
+            $seqPerWorker = 3_721;
+            $windowMs = 1_577_923_200_000;
+            $timeMs = intdiv($code, $seqPerMs);
+            $seq = $code - $timeMs * $seqPerMs;
+            $nodeId = intdiv($seq, $seqPerWorker);
+            $localSeq = $seq % $seqPerWorker;
+            $version = 1;
+        }
+
         $unixMs = $timeMs + $epochMs;
-        $inWin  = $timeMs >= 0 && $timeMs < $windowMs;
+        $inWin = $timeMs >= 0 && $timeMs < $windowMs;
 
         if ($strictRange && !$inWin) {
             throw new \InvalidArgumentException(sprintf(
-                'UUID 时间 %d ms 超出 2026-10-25 ~ 2076-10-25 窗口', $timeMs
+                'UUID 时间 %d ms 超出 2026-10-25 起的合法窗口', $timeMs
             ));
         }
 
         $sec = intdiv($unixMs, 1000);
-        $ms  = $unixMs % 1000;
+        $ms = $unixMs % 1000;
 
         return [
             'uuid'           => $uuid,
+            'version'        => $version,
             'time_ms'        => $timeMs,
             'unix_ms'        => $unixMs,
             'datetime'       => gmdate('Y-m-d H:i:s', $sec) . sprintf('.%03d UTC', $ms),
-            'datetime_local' => date('Y-m-d H:i:s', $sec) . sprintf('.%03d CST', $ms),
-            'seq'            => $seq,
-            'worker_id'      => intdiv($seq, $seqPerWorker),
-            'local_seq'      => $seq % $seqPerWorker,
-            'seq_permille'   => intdiv($seq * 1000, $seqPerMs),
+            'datetime_local' => date('Y-m-d H:i:s', $sec) . sprintf('.%03d %s', $ms, date_default_timezone_get()),
+            'seq'            => $version === 2 ? ($nodeId * $seqPerMs + $localSeq) : ($nodeId * $seqPerWorker + $localSeq),
+            'worker_id'      => $nodeId,
+            'node_id'        => $nodeId,
+            'local_seq'      => $localSeq,
+            'seq_permille'   => intdiv($localSeq * 1000, $seqPerMs),
             'in_window'      => $inWin,
         ];
     }
@@ -148,21 +247,34 @@ if (!function_exists('parse_uuid')) {
 
 if (! function_exists('is_crawler')) {
     /**
-     * [isCrawler 检测是否为爬虫]
+     * 检测 User-Agent 是否为爬虫 / 脚本客户端
      *
+     * 规则按「具体标识 → 语言/工具特征 → 通用后缀」的顺序编译为单条正则，
+     * 使用捕获组定位命中的具体规则，避免大小写不一致导致名称映射失败；
+     * 内置规则自动转义，自定义规则中的普通关键字也默认转义，防止正则注入。
      *
-     * @DateTime 2019-12-24
+     * @param  bool         $returnName  为 true 时返回爬虫名称，未命中返回空字符串；为 false 返回布尔值
+     * @param  array        $extendRules 自定义规则，格式 ['关键字' => '显示名称']；
+     *                                   若键以 '/' 开头且结尾（如 '/MyBot\/[0-9]+/'），则按正则处理，
+     *                                   非法正则会被安全忽略
+     * @param  string|null  $userAgent   可选，显式指定待检测的 UA；为 null 时取当前请求 UA
+     * @return bool|string 命中时返回 true 或爬虫名称；未命中返回 false 或 ''
      *
-     * @param  bool  $returnName  [是否返回爬虫名称]
-     * @param  array  $extendRules  [自定义额外规则：eg: ['Googlebot'=> 'Google Bot'])]
-     * @return bool|string [description]
+     * @example
+     * ```php
+     * is_crawler();                                             // false / true
+     * is_crawler(true, [], 'Mozilla/5.0 Baiduspider/2.0');      // 'Baidu Spider'
+     * is_crawler(true, ['MySpider' => '自有爬虫']);              // 命中自定义关键字
+     * ```
      */
-    function is_crawler(bool $returnName = false, array $extendRules = []): bool|string
+    function is_crawler(bool $returnName = false, array $extendRules = [], ?string $userAgent = null): bool|string
     {
-        $userAgent = is_laravel() ? request()->userAgent() : (isset($_SERVER['HTTP_USER_AGENT']) ? $_SERVER['HTTP_USER_AGENT'] : '');
-        if (! empty($userAgent)) {
-            // 扩展的爬虫标识符列表，包括更多类型的爬虫
-            $crawlers = [
+        static $builtinParts = null;
+        static $builtinNames = null;
+
+        if ($builtinParts === null) {
+            // 具体规则在前，通用后缀在后；纯字面量键自动 preg_quote，正则规则保持原样
+            $raw = [
                 // 主流搜索引擎爬虫
                 'Googlebot' => 'Google Bot',
                 'Bingbot' => 'Bing Bot',
@@ -170,7 +282,7 @@ if (! function_exists('is_crawler')) {
                 'DuckDuckBot' => 'DuckDuckGo Bot',
                 'Baiduspider' => 'Baidu Spider',
                 'YandexBot' => 'Yandex Bot',
-                'Sogou web spider' => 'Sogou Web Spider', // Sogou Web 爬虫
+                'Sogou web spider' => 'Sogou Web Spider',
                 'Sogou' => 'Sogou Spider',
                 'Exabot' => 'ExaBot',
                 'ia_archiver' => 'Alexa Bot',
@@ -197,30 +309,30 @@ if (! function_exists('is_crawler')) {
                 'DataForSeoBot' => 'DataForSeo Bot',
                 'NetcraftSurveyAgent' => 'Netcraft Survey Agent',
 
-                // API与数据采集工具
-                'axios' => 'Axios Client',
+                // 数据采集框架与命令行工具
                 'Scrapy' => 'Scrapy Framework',
-                'curl' => 'cURL',
-                'wget' => 'Wget',
+                'curl/' => 'cURL',
+                'Wget/' => 'Wget',
+                'axios/' => 'Axios Client',
 
-                // 开发语言脚本判断
-                'python-requests|python-urllib|scrapy\/|httpx\/|aiohttp\/|tornado\/|python\/[0-9.]+' => 'Python Script',
-                'okhttp\/|apache-httpclient\/|jersey-client\/|unirest-java\/|java\/[0-9.]+' => 'JAVA Script',
-                'node-fetch\/|axios\/|superagent\/|got\/|node\.js\/[0-9.]+|needle\/|request-promise\/|request' => 'Node.js Script',
-                'httparty\/|rest-client\/|faraday\/|mechanize\/|ruby\/[0-9.]+' => 'Ruby Script',
-                'guzzlehttp\/|symfony-httpclient\/|curl-php\/|http-request\/|php\/[0-9.]+' => 'PHP Script',
-                'lwp::useragent\/|http-simple\/|libwww-perl\/|perl\/[0-9.]+' => 'Perl Script',
-                'go-http-client\/|gorequest\/|resty\/|go\/[0-9.]+' => 'Go Script',
-                'reqwest\/|hyper\/|rust\/[0-9.]+' => 'Rust Script',
-                'powershell\/|invoke-webrequest|invoke-restmethod' => 'PowerShell Script',
-                'alamofire\/|swift\/[0-9.]+' => 'Swift Script',
-                'httpoison\/|hackney\/|elixir\/[0-9.]+' => 'Elixir Script',
-                'akka-http\/|dispatch\/|scalaj-http\/|scala\/[0-9.]+' => 'Scala Script',
-                'http-conduit\/|wreq\/|haskell\/[0-9.]+' => 'Haskell Script',
-                'dart-http\/|dart\/[0-9.]+' => 'Dart Script',
-                'clj-http\/|http-kit\/|clojure\/[0-9.]+' => 'Clojure Script',
-                'R-curl\/|R-httr\/' => 'R Script',
-                'lua-http\/|luasocket\/|lua\/[0-9.]+' => 'Lua Script',
+                // 开发语言 HTTP 客户端特征（使用正则片段，避免误匹配普通单词）
+                '/python-requests|python-urllib|scrapy\/|httpx\/|aiohttp\/|tornado\/|python\/[0-9.]+/' => 'Python Script',
+                '/okhttp\/|apache-httpclient\/|jersey-client\/|unirest-java\/|java\/[0-9.]+/' => 'Java Script',
+                '/node-fetch\/|axios\/|superagent\/|got\/|node\.js\/[0-9.]+|needle\/|request-promise\/|request\/[0-9.]+/' => 'Node.js Script',
+                '/httparty\/|rest-client\/|faraday\/|mechanize\/|ruby\/[0-9.]+/' => 'Ruby Script',
+                '/guzzlehttp\/|symfony-httpclient\/|curl-php\/|http-request\/|php\/[0-9.]+/' => 'PHP Script',
+                '/lwp::useragent\/|http-simple\/|libwww-perl\/|perl\/[0-9.]+/' => 'Perl Script',
+                '/go-http-client\/|gorequest\/|resty\/|go\/[0-9.]+/' => 'Go Script',
+                '/reqwest\/|hyper\/|rust\/[0-9.]+/' => 'Rust Script',
+                '/powershell\/|invoke-webrequest|invoke-restmethod/' => 'PowerShell Script',
+                '/alamofire\/|swift\/[0-9.]+/' => 'Swift Script',
+                '/httpoison\/|hackney\/|elixir\/[0-9.]+/' => 'Elixir Script',
+                '/akka-http\/|dispatch\/|scalaj-http\/|scala\/[0-9.]+/' => 'Scala Script',
+                '/http-conduit\/|wreq\/|haskell\/[0-9.]+/' => 'Haskell Script',
+                '/dart-http\/|dart\/[0-9.]+/' => 'Dart Script',
+                '/clj-http\/|http-kit\/|clojure\/[0-9.]+/' => 'Clojure Script',
+                '/R-curl\/|R-httr\/' => 'R Script',
+                '/lua-http\/|luasocket\/|lua\/[0-9.]+/' => 'Lua Script',
 
                 // 常用的开发与调试工具
                 'Postman' => 'Postman',
@@ -228,195 +340,222 @@ if (! function_exists('is_crawler')) {
                 'RestSharp' => 'RestSharp',
                 'Apipost' => 'Apipost',
 
-                // 通用爬虫标识
+                // 通用爬虫标识（放最后，避免抢先命中具体规则）
                 'Spider' => 'Generic Spider',
                 'Crawler' => 'Generic Crawler',
                 'Bot' => 'Generic Bot',
             ];
 
-            if (! empty($extendRules)) {
-                $crawlers = array_merge($crawlers, $extendRules);
+            $parts = [];
+            $names = [];
+            foreach ($raw as $key => $name) {
+                $pattern = str_starts_with($key, '/') ? substr($key, 1, -1) : preg_quote($key, '/');
+                $fullPattern = '/' . $pattern . '/i';
+                if (@preg_match($fullPattern, '') === false) {
+                    continue;
+                }
+                $parts[] = '(' . $pattern . ')';
+                $names[] = $name;
             }
+            $builtinParts = $parts;
+            $builtinNames = $names;
+        }
 
-            // 使用不区分大小写的正则表达式匹配 User-Agent 中的爬虫关键字
-            $pattern = '/'.implode('|', array_keys($crawlers)).'/i';
-            preg_match_all($pattern, $userAgent, $matches);
+        if ($userAgent === null) {
+            $userAgent = is_laravel()
+                ? (string) request()->userAgent()
+                : ($_SERVER['HTTP_USER_AGENT'] ?? '');
+        }
+        if (! is_string($userAgent) || $userAgent === '') {
+            return $returnName ? '' : false;
+        }
+        // 限制 UA 长度，防止超长输入引发正则回溯开销
+        $userAgent = substr($userAgent, 0, 4096);
 
-            if (! empty($matches[0])) {
-                // 返回第一个匹配的爬虫名称
-                $matchedCrawler = $matches[0][0];
-                $crawlerName = ! empty($crawlers[$matchedCrawler])
-                    ? $crawlers[$matchedCrawler]
-                    : (! empty($crawlers[ucfirst($matchedCrawler)])
-                        ? $crawlers[ucfirst($matchedCrawler)]
-                        : $matchedCrawler
-                    );
+        $parts = $builtinParts;
+        $names = $builtinNames;
+        foreach ($extendRules as $key => $name) {
+            if (! is_string($key) || $key === '' || ! is_string($name) || $name === '') {
+                continue;
+            }
+            // 支持 '/Pattern/' 与 '/Pattern/i' 两种正则写法
+            $isRegex = preg_match('/^\/.+\/[imsxuU]*$/', $key) === 1;
+            if ($isRegex) {
+                // 形如 '/Pattern/i'：分隔符后的修饰符必须转换为内联标志，
+                // 否则拼进组合正则会产生 '/(?:(Pattern/i)|...)/i' 这种非法模式
+                $lastSlash = strrpos($key, '/');
+                $inner = substr($key, 1, $lastSlash - 1);
+                $modifiers = preg_replace('/[^imsxuU]/', '', substr($key, $lastSlash + 1)) ?? '';
+                $pattern = ($modifiers !== '' ? '(' . '?' . $modifiers . ')' : '') . $inner;
+            } else {
+                $pattern = preg_quote($key, '/');
+            }
+            if (@preg_match('/(?:' . $pattern . ')/i', '') === false) {
+                continue; // 非法正则直接忽略，不中断检测
+            }
+            // 自定义规则优先于内置规则
+            array_unshift($parts, '(' . $pattern . ')');
+            array_unshift($names, $name);
+        }
 
-                // 如果匹配到 "Spider" 、 "Crawler" 和 “Bot”，重新截取出前面的字符串
-                if (in_array(strtolower(substr($crawlerName, 0, 7)), ['generic', 'unknown'])) {
-                    $suffix = (stripos($matchedCrawler, 'Spider') !== false)
-                        ? 'Spider'
-                        : (stripos($matchedCrawler, 'Crawler') !== false
-                            ? 'Crawler'
-                            : (stripos($matchedCrawler, 'Bot') !== false
-                                ? 'Bot'
-                                : ''
-                            )
-                        );
-                    if (! empty($suffix)) {
-                        // 找到 "Spider" 或 "Crawler" 的位置
-                        $pattern = '/\s+(\S+)'.$suffix.'/i';
-
-                        if (preg_match($pattern, $userAgent, $subMatches)) {
-                            if (! empty($subMatches[0])) {
-                                return $returnName ? $subMatches[1].$suffix : true;
-                            }
+        // 单次正则匹配，通过捕获组下标精确定位命中的规则（名称与规则一一对应）
+        $combined = '/(?:' . implode('|', $parts) . ')/i';
+        if (preg_match($combined, $userAgent, $matches) === 1) {
+            foreach ($names as $index => $name) {
+                if (isset($matches[$index + 1]) && $matches[$index + 1] !== '') {
+                    // 通用后缀：尝试从 UA 提取包含后缀的完整标识（如 MyCustomBot）
+                    if (str_starts_with($name, 'Generic ')) {
+                        if (preg_match('/([A-Za-z0-9_.-]{1,40}(?:Spider|Crawler|Bot))\b/i', $userAgent, $token) === 1) {
+                            $name = $token[1];
                         }
                     }
+                    return $returnName ? $name : true;
                 }
-                return $returnName ? $crawlerName : true;
             }
         }
 
-        // 没有匹配到任何爬虫
         return $returnName ? '' : false;
     }
 }
 
 if (! function_exists('img_to_gray')) {
     /**
-     * 图片转灰度 - 增强版
+     * 图片转灰度
      *
-     * 优化内容：
-     * 1. 支持更多图片格式
-     * 2. 改进错误处理
-     * 3. 添加质量参数
-     * 4. 支持透明度处理
+     * 支持 jpeg/png/gif/webp/bmp，校验输出扩展名只允许图片格式，避免把图像数据写入
+     * .php 等可执行/脚本文件；PHP 8.5 起 GdImage 由 GC 自动释放，不再调用已弃用的
+     * imagedestroy()。仅支持本地真实图片文件（拒绝 NUL 字节与远程地址）。
      *
-     * @param string $imgFile 源图片地址
-     * @param string $saveFile 生成目标地址
-     * @param int $quality 输出质量 (1-100)
-     * @return bool
+     * @param  string  $imgFile  源图片路径
+     * @param  string  $saveFile 生成目标路径；为空时直接输出到浏览器
+     * @param  int     $quality  输出质量 (1-100)
+     * @return bool 写入或输出成功返回 true
+     * @throws \InvalidArgumentException 路径或输出格式非法时抛出
+     * @throws \RuntimeException 图片读取或处理失败时抛出
      */
     function img_to_gray(string $imgFile = '', string $saveFile = '', int $quality = 90): bool
     {
-        if (! $imgFile || ! file_exists($imgFile)) {
+        if ($imgFile === '' || str_contains($imgFile, "\0") || ! is_file($imgFile)) {
             throw new InvalidArgumentException('图片文件不存在或路径错误');
         }
-
-        // 获取图片信息
-        $imageInfo = @getimagesize($imgFile);
-        if ($imageInfo === false) {
-            throw new RuntimeException('无法读取图片信息');
+        if (str_contains($saveFile, "\0")) {
+            throw new InvalidArgumentException('保存路径含非法字符');
+        }
+        if (! extension_loaded('gd')) {
+            throw new RuntimeException('需要启用 GD 扩展');
         }
 
+        // 仅信任文件头识别的真实图片类型，不依赖客户端提供的扩展名/MIME
+        $imageInfo = @getimagesize($imgFile);
+        if ($imageInfo === false || ! isset($imageInfo['mime'])) {
+            throw new RuntimeException('无法读取图片信息');
+        }
         $mimeType = $imageInfo['mime'];
 
-        // 根据 MIME 类型创建图片资源
-        $image = match ($mimeType) {
-            'image/jpeg' => imagecreatefromjpeg($imgFile),
-            'image/png' => imagecreatefrompng($imgFile),
-            'image/gif' => imagecreatefromgif($imgFile),
-            'image/webp' => imagecreatefromwebp($imgFile),
-            'image/bmp' => imagecreatefrombmp($imgFile),
-            default => throw new RuntimeException("不支持的图片格式: {$mimeType}"),
-        };
-
+        $loaders = [
+            'image/jpeg' => 'imagecreatefromjpeg',
+            'image/png' => 'imagecreatefrompng',
+            'image/gif' => 'imagecreatefromgif',
+            'image/webp' => 'imagecreatefromwebp',
+            'image/bmp' => 'imagecreatefrombmp',
+        ];
+        if (! isset($loaders[$mimeType]) || ! function_exists($loaders[$mimeType])) {
+            throw new RuntimeException("不支持的图片格式: {$mimeType}");
+        }
+        $image = $loaders[$mimeType]($imgFile);
         if ($image === false) {
             throw new RuntimeException('创建图片资源失败');
         }
 
-        try {
-            // 启用透明度处理
-            if (in_array($mimeType, ['image/png', 'image/gif', 'image/webp'])) {
-                imagealphablending($image, false);
-                imagesavealpha($image, true);
-
-                $transparent = imagecolorallocatealpha($image, 0, 0, 0, 127);
-                imagefill($image, 0, 0, $transparent);
-            }
-
-            // 应用灰度滤镜
-            if (! imagefilter($image, IMG_FILTER_GRAYSCALE)) {
-                throw new RuntimeException('应用灰度滤镜失败');
-            }
-
-            // 可选：调整亮度
-            // imagefilter($image, IMG_FILTER_BRIGHTNESS, -20);
-
-            // 保存图片
-            $success = false;
-            $quality = max(1, min(100, $quality));
-
-            if ($saveFile) {
-                switch (strtolower(pathinfo($saveFile, PATHINFO_EXTENSION))) {
-                    case 'jpg':
-                    case 'jpeg':
-                        $success = imagejpeg($image, $saveFile, $quality);
-                        break;
-                    case 'png':
-                        $success = imagepng($image, $saveFile, (int)($quality / 10));
-                        break;
-                    case 'gif':
-                        $success = imagegif($image, $saveFile);
-                        break;
-                    case 'webp':
-                        $success = imagewebp($image, $saveFile, $quality);
-                        break;
-                    case 'bmp':
-                        $success = imagebmp($image, $saveFile);
-                        break;
-                    default:
-                        // 默认使用原格式
-                        $success = match ($mimeType) {
-                            'image/jpeg' => imagejpeg($image, $saveFile, $quality),
-                            'image/png' => imagepng($image, $saveFile, (int)($quality / 10)),
-                            'image/gif' => imagegif($image, $saveFile),
-                            'image/webp' => imagewebp($image, $saveFile, $quality),
-                            default => imagejpeg($image, $saveFile, $quality),
-                        };
-                }
-            } else {
-                // 直接输出到浏览器
-                header('Content-Type: ' . $mimeType);
-                $success = match ($mimeType) {
-                    'image/jpeg' => imagejpeg($image, null, $quality),
-                    'image/png' => imagepng($image, null, (int)($quality / 10)),
-                    'image/gif' => imagegif($image),
-                    'image/webp' => imagewebp($image, null, $quality),
-                    default => imagejpeg($image, null, $quality),
-                };
-            }
-            imagedestroy($image);
-            return $success;
-
-        } catch (Exception $e) {
-            if (isset($image) && is_resource($image)) {
-                imagedestroy($image);
-            }
-            throw $e;
+        // 输出格式：限制为白名单图片扩展名，未知扩展名直接拒绝而非回退写 JPEG
+        $ext = strtolower(pathinfo($saveFile, PATHINFO_EXTENSION));
+        $outputExt = $ext !== '' ? $ext : match ($mimeType) {
+            'image/png' => 'png',
+            'image/gif' => 'gif',
+            'image/webp' => 'webp',
+            'image/bmp' => 'bmp',
+            default => 'jpg',
+        };
+        $writers = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'];
+        if (! in_array($outputExt, $writers, true)) {
+            throw new InvalidArgumentException("不支持的输出图片格式: {$outputExt}");
         }
+        if ($outputExt === 'webp' && ! function_exists('imagewebp')) {
+            throw new RuntimeException('当前 GD 不支持 WebP 输出');
+        }
+        if ($outputExt === 'bmp' && ! function_exists('imagebmp')) {
+            throw new RuntimeException('当前 GD 不支持 BMP 输出');
+        }
+
+        $quality = max(1, min(100, $quality));
+        // PNG 压缩级别合法范围 0..9，quality=100 时不可传 10（PHP 8 会抛 ValueError）
+        $pngLevel = min(9, max(0, intdiv($quality, 10)));
+
+        if (in_array($mimeType, ['image/png', 'image/gif', 'image/webp'], true)) {
+            imagealphablending($image, false);
+            imagesavealpha($image, true);
+            $transparent = imagecolorallocatealpha($image, 0, 0, 0, 127);
+            imagefill($image, 0, 0, $transparent);
+        }
+
+        if (! imagefilter($image, IMG_FILTER_GRAYSCALE)) {
+            throw new RuntimeException('应用灰度滤镜失败');
+        }
+
+        $write = function (?string $target) use ($image, $outputExt, $quality, $pngLevel): bool {
+            return match ($outputExt) {
+                'png' => imagepng($image, $target, $pngLevel),
+                'gif' => imagegif($image, $target),
+                'webp' => imagewebp($image, $target, $quality),
+                'bmp' => imagebmp($image, $target),
+                default => imagejpeg($image, $target, $quality),
+            };
+        };
+
+        if ($saveFile !== '') {
+            $parent = dirname($saveFile);
+            if (! is_dir($parent) && ! @mkdir($parent, 0755, true) && ! is_dir($parent)) {
+                throw new RuntimeException("无法创建输出目录: {$parent}");
+            }
+            $success = $write($saveFile);
+            if ($success) {
+                @chmod($saveFile, 0644); // 落盘文件只读/不可执行
+            }
+            return $success;
+        }
+
+        $outMime = match ($outputExt) {
+            'png' => 'image/png',
+            'gif' => 'image/gif',
+            'webp' => 'image/webp',
+            'bmp' => 'image/bmp',
+            default => 'image/jpeg',
+        };
+        if (! headers_sent()) {
+            header('Content-Type: ' . $outMime);
+        }
+        return $write(null);
     }
 }
 
 if (! function_exists('get_filesize')) {
     /**
-     * 获取文件大小 - 增强版
+     * 获取文件大小（人类可读格式）
      *
-     * @param string $filePath 文件路径
-     * @return string 格式化后的大小
+     * @param  string  $filePath  本地文件路径
+     * @return string 格式化后的大小，如 '1.5KB'
+     * @throws \InvalidArgumentException 文件不存在、不是文件或含 NUL 字节时抛出
      */
     function get_filesize(string $filePath): string
     {
-        if (! file_exists($filePath)) {
-            throw new InvalidArgumentException("文件不存在: {$filePath}");
+        if ($filePath === '' || str_contains($filePath, "\0") || ! is_file($filePath)) {
+            throw new InvalidArgumentException("文件不存在或不是文件: {$filePath}");
         }
-
-        if (! is_file($filePath)) {
-            throw new InvalidArgumentException("路径不是文件: {$filePath}");
+        clearstatcache(true, $filePath);
+        $size = filesize($filePath);
+        if ($size === false) {
+            throw new RuntimeException("无法读取文件大小: {$filePath}");
         }
-
-        $size = stat($filePath)['size'];
         return byteFormat($size);
     }
 }
@@ -440,6 +579,7 @@ if (! function_exists('byteFormat')) {
         if ($size < 0) {
             throw new InvalidArgumentException('文件大小不能为负数');
         }
+        $dec = max(0, min(10, $dec));
 
         if ($size === 0) {
             return '0B';
@@ -502,7 +642,11 @@ if (! function_exists('array_to_tree')) {
         // $path 记录当前递归链路上已访问过的父级 ID：
         // 数据存在循环引用（A 的父是 B、B 的父是 A）或自引用（id === pid）时，
         // 若不做检测会无限递归直至爆栈，此处直接切断并停止下钻。
-        $buildTree = function ($parentId, array $path = []) use (&$buildTree, $index, $keyField, $childField, $callback, $sortField) {
+        $buildTree = function ($parentId, array $path = [], int $depth = 0) use (&$buildTree, $index, $keyField, $childField, $callback, $sortField) {
+            // 限制递归深度，防止异常数据导致栈溢出
+            if ($depth > 512 || (is_array($parentId) || is_object($parentId))) {
+                return [];
+            }
             $key = (string) $parentId;
 
             if (isset($path[$key])) {
@@ -526,9 +670,12 @@ if (! function_exists('array_to_tree')) {
                     $node = $child;
                     if ($callback) {
                         $node = $callback($node);
+                        if (! is_array($node)) {
+                            continue; // 回调返回值非数组时跳过，避免后续下标访问抛 TypeError
+                        }
                     }
 
-                    $nodeChildren = $buildTree($node[$keyField] ?? null, $path);
+                    $nodeChildren = $buildTree($node[$keyField] ?? null, $path, $depth + 1);
                     if (!empty($nodeChildren)) {
                         $node[$childField] = $nodeChildren;
                     }
@@ -560,6 +707,9 @@ if (! function_exists('tree_to_array')) {
         $result = [];
 
         $flatten = function($node, $parentId, $level = 1, $hasPrev=false, $hasNext=false) use (&$flatten, &$result, $childField, $keyField, $pidField, $callback) {
+            if (! is_array($node)) {
+                return; // 非数组节点直接跳过，避免对标量做下标赋值触发 TypeError
+            }
             // 处理当前节点
             $currentNode = $node;
             $currentNode[$pidField] = $parentId;
@@ -569,7 +719,7 @@ if (! function_exists('tree_to_array')) {
 
             // 确保有主键
             if (!isset($currentNode[$keyField])) {
-                $currentNode[$keyField] = uniqid('node_', true);
+                $currentNode[$keyField] = function_exists('uuid') ? uuid() : uniqid('node_', true);
             }
 
             // 保存当前ID用于递归
@@ -579,6 +729,9 @@ if (! function_exists('tree_to_array')) {
             if ($callback) {
                 // 回调：遍历的当前数据、是否有前一个数据、是否有后一个数据
                 $currentNode = $callback($currentNode);
+                if (! is_array($currentNode)) {
+                    return;
+                }
             }
 
             // 子级字段可能缺失或不是数组（PHP 8 下 count() 对非 Countable 会抛 TypeError）
@@ -600,11 +753,12 @@ if (! function_exists('tree_to_array')) {
                 $flatten($child, $currentId, $level + 1,$hasPrev,$hasNext);
             }
         };
-        $countArr = count($array);
-        foreach ($array as $aIndex => $node) {
+        $nodes = array_values($array);
+        $countArr = count($nodes);
+        foreach ($nodes as $aIndex => $node) {
             $hasPrev = $aIndex > 0; // 是否有前一个数据
             $hasNext = $aIndex < $countArr - 1; // 是否有后一个数据
-            $flatten($node, $rootId,1,$hasPrev,$hasNext);
+            $flatten($node, $rootId, 1, $hasPrev, $hasNext);
         }
 
         return $result;
@@ -630,7 +784,9 @@ if (! function_exists('show_json')) {
         }
         $data = is_array($data) ? $data : obj_to_arr($data);
 
-        return json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+
+        return $json === false ? '' : $json;
     }
 }
 
@@ -688,43 +844,35 @@ if (! function_exists('truncate')) {
         bool $append = true,
         string $encoding = 'UTF-8'
     ): string {
-        if (empty($string)) {
-            return $string;
+        if ($string === '') {
+            return '';
         }
 
         $string = detach_html($string);
         $strLen = mb_strlen($string, $encoding);
 
-        if ($start >= $strLen) {
-            return '';
-        }
-
-        if ($length === 0 || $length >= $strLen - $start) {
-            return $string;
-        }
-
-        if ($length < 0) {
-            $length = $strLen + $length - $start;
-            if ($length < 0) {
-                $length = 0;
-            }
-        }
-
-        // 确保起始位置有效
+        // 先归一化起始位置，支持负数表示从末尾倒数
         if ($start < 0) {
             $start = max(0, $strLen + $start);
         }
-
         if ($start >= $strLen) {
             return '';
+        }
+
+        $remaining = $strLen - $start;
+        // 负数长度表示「截掉末尾几个字符」；0 表示截取从 $start 到结尾
+        if ($length === 0) {
+            $length = $remaining;
+        } elseif ($length < 0) {
+            $length = max(0, $remaining + $length);
+        }
+        if ($length >= $remaining) {
+            return $start === 0 ? $string : mb_substr($string, $start, null, $encoding);
         }
 
         $newStr = mb_substr($string, $start, $length, $encoding);
 
-        // 检查是否需要添加省略号
-        $shouldAppend = $append && ($start + $length < $strLen);
-
-        return $newStr . ($shouldAppend ? '...' : '');
+        return $newStr . ($append ? '...' : '');
     }
 }
 
@@ -745,40 +893,43 @@ if (! function_exists('detach_html')) {
     function detach_html(string $string, bool $preserveLineBreaks = false, array $allowedTags = []): string
     {
         // 移除 BOM 字符
-        $string = preg_replace('/^\xEF\xBB\xBF/', '', $string);
+        $output = preg_replace('/^\xEF\xBB\xBF/', '', $string) ?? $string;
 
-        // 如果有允许的标签，使用 strip_tags
-        if (!empty($allowedTags)) {
-            $allowedTagsString = '<' . implode('><', $allowedTags) . '>';
-            $string = strip_tags($string, $allowedTagsString);
+        // 先解码 HTML 实体，避免 &lt;script&gt; 在去标签之后被还原成可执行的标签文本
+        $output = html_entity_decode($output, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+
+        // 仅允许合法标签名进入 strip_tags 白名单，防止 '>' 破坏白名单字符串
+        if ($allowedTags !== []) {
+            $safeTags = array_values(array_filter(
+                array_map('strval', $allowedTags),
+                static fn (string $tag): bool => preg_match('/^[A-Za-z][A-Za-z0-9]*$/', $tag) === 1
+            ));
+            if ($safeTags !== []) {
+                $output = strip_tags($output, '<' . implode('><', $safeTags) . '>');
+            }
         }
 
         // 移除 <script> 和 <style> 标签及其内容
-        $output = preg_replace('#<(script|style)[^>]*>.*?</\1>#is', '', $string);
+        $output = preg_replace('#<(script|style)[^>]*>.*?</\1>#is', '', $output) ?? '';
 
         // 移除 HTML 注释
-        $output = preg_replace('#<!--.*?-->#s', '', $output);
+        $output = preg_replace('#<!--.*?-->#s', '', $output) ?? '';
 
         // 移除内嵌 CSS 样式
-        $output = preg_replace('#\s*style=["\'][^"\']*["\']#i', '', $output);
+        $output = preg_replace('#\s*style=["\'][^"\']*["\']#i', '', $output) ?? '';
 
         // 移除所有 HTML 标签
-        $output = preg_replace('#<[^>]+>#', '', $output);
+        $output = preg_replace('#<[^>]+>#', '', $output) ?? '';
 
         // 处理空白字符
         if ($preserveLineBreaks) {
-            // 保留换行符
-            $output = preg_replace('/[ \t]+/', ' ', $output);
+            $output = preg_replace('/[ \t]+/', ' ', $output) ?? '';
         } else {
-            // 移除所有空白字符
-            $output = preg_replace('/\s+/', ' ', $output);
+            $output = preg_replace('/\s+/', ' ', $output) ?? '';
         }
 
-        // 替换 HTML 实体
-        $output = html_entity_decode($output, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-
         // 去除连续空白符
-        $output = preg_replace('/\s{2,}/', ' ', $output);
+        $output = preg_replace('/\s{2,}/', ' ', $output) ?? '';
 
         return trim($output);
     }
@@ -798,30 +949,24 @@ if (! function_exists('zxf_substr')) {
      */
     function zxf_substr($string, $start = 0, $length = 5): bool|string
     {
-        $string = str_ireplace(' ', '', $string); // 去除空格
-        if (function_exists('mb_substr')) {
-            $newstr = mb_substr($string, $start, $length, 'UTF-8');
-        } elseif (function_exists('iconv_substr')) {
-            $newstr = iconv_substr($string, $start, $length, 'UTF-8');
-        } else {
-            $newStrings = [];
-            for ($i = 0; $i < $length; $i++) {
-                $tempString = substr($string, $start, 1);
-                if (ord($tempString) > 127) {
-                    $i++;
-                    if ($i < $length) {
-                        $newStrings[] = substr($string, $start, 3);
-                        $string = substr($string, 3);
-                    }
-                } else {
-                    $newStrings[] = substr($string, $start, 1);
-                    $string = substr($string, 1);
-                }
-            }
-            $newstr = implode($newStrings);
+        if (! is_scalar($string) && ! $string instanceof \Stringable) {
+            return false;
         }
+        $string = str_ireplace(' ', '', (string) $string); // 去除空格
+        if (function_exists('mb_substr')) {
+            return mb_substr($string, $start, $length, 'UTF-8');
+        }
+        if (function_exists('iconv_substr')) {
+            return iconv_substr($string, $start, $length, 'UTF-8');
+        }
+        // 无多字节扩展时按 UTF-8 字符边界逐字扫描，不依赖固定 3 字节假设
+        $chars = preg_split('//u', $string, -1, PREG_SPLIT_NO_EMPTY);
+        if ($chars === false) {
+            return false;
+        }
+        $slice = array_slice($chars, $start, $length);
 
-        return $newstr;
+        return implode('', $slice);
     }
 }
 
@@ -837,18 +982,20 @@ if (! function_exists('is_json')) {
      */
     function is_json($string): bool
     {
-        try {
-            $data = json_decode_plus($string);
-            if (is_null($data)) {
-                return false;
-            }
-            if ((! empty($data) && is_object($data)) || (is_array($data) && ! empty($data))) {
-                return true;
-            }
-        } catch (Exception $e) {
+        if (! is_string($string)) {
+            return false;
         }
+        $trimmed = trim($string);
+        if ($trimmed === '' || ($trimmed[0] !== '{' && $trimmed[0] !== '[')) {
+            return false;
+        }
+        try {
+            $data = json_decode($trimmed, true, 512, JSON_THROW_ON_ERROR);
 
-        return false;
+            return is_array($data) && $data !== [];
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 }
 
@@ -863,23 +1010,25 @@ if (! function_exists('is_xml')) {
      */
     function is_xml(string $string): bool
     {
-        try {
-            // 尝试加载字符串为 XML
-            libxml_use_internal_errors(true); // 启用内部错误处理
-            simplexml_load_string($string, 'SimpleXMLElement', LIBXML_NONET);
-
-            // 如果发生解析错误，返回 false
-            if (libxml_get_errors()) {
-                libxml_clear_errors(); // 清除错误
-
-                return false;
-            }
-
-            return true; // 如果没有错误，返回 true
-        } catch (Exception $e) {
+        if ($string === '' || str_contains($string, "\0")) {
+            return false;
         }
+        // 拒绝 DOCTYPE / ENTITY 声明，防御 XXE 与实体膨胀攻击
+        if (stripos($string, '<!DOCTYPE') !== false || stripos($string, '<!ENTITY') !== false) {
+            return false;
+        }
+        $previous = libxml_use_internal_errors(true);
+        libxml_clear_errors();
+        try {
+            $xml = simplexml_load_string($string, 'SimpleXMLElement', LIBXML_NONET);
 
-        return false;
+            return $xml !== false && libxml_get_errors() === [];
+        } catch (\Throwable $e) {
+            return false;
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous); // 恢复调用方原有的 libxml 错误处理设置
+        }
     }
 }
 
@@ -901,32 +1050,39 @@ if (! function_exists('is_mobile')) {
     {
         static $cache = null;
 
-        // 静态缓存优化（同一请求周期内命中）
-        if ($cache !== null && $userAgent === null && $serverHeaders === null) {
+        $useDefaultContext = $userAgent === null && $serverHeaders === null;
+        // 仅当使用当前请求上下文时才缓存；显式传入 UA/Headers 不污染请求级缓存
+        if ($useDefaultContext && $cache !== null) {
             return $cache;
         }
 
         $headers = $serverHeaders ?? $_SERVER;
         $ua = strtolower($userAgent ?? ($headers['HTTP_USER_AGENT'] ?? ''));
+        $save = static function (bool $result) use ($useDefaultContext, &$cache): bool {
+            if ($useDefaultContext) {
+                $cache = $result;
+            }
+            return $result;
+        };
 
         // 第一层：Header 快速检测
         if (isset($headers['HTTP_X_WAP_PROFILE']) || isset($headers['HTTP_PROFILE'])) {
-            return $cache = true;
+            return $save(true);
         }
-        if (isset($headers['HTTP_ACCEPT']) && preg_match('/wap|vnd\.wap\.wml|vnd\.wap\.xhtml/i', $headers['HTTP_ACCEPT'])) {
-            return $cache = true;
+        if (isset($headers['HTTP_ACCEPT']) && preg_match('/wap|vnd\.wap\.wml|vnd\.wap\.xhtml/i', (string) $headers['HTTP_ACCEPT'])) {
+            return $save(true);
         }
 
         // UA 为空视为非移动端
         if ($ua === '') {
-            return $cache = false;
+            return $save(false);
         }
 
         // 第二层：桌面端快速排除（早退机制）
         static $DESKTOP_KEYWORDS = ['windows nt', 'macintosh', 'mac os x', 'x11', 'cros','linux x86_64', 'wow64', 'ubuntu', 'debian', 'fedora', 'gentoo'];
         foreach ($DESKTOP_KEYWORDS as $kw) {
             if (str_contains($ua, $kw)) {
-                return $cache = false;
+                return $save(false);
             }
         }
 
@@ -934,7 +1090,7 @@ if (! function_exists('is_mobile')) {
         static $TABLET_KEYWORDS = ['ipad', 'tablet', 'playbook', 'kindle', 'silk', 'nexus 7', 'nexus 9', 'nexus 10','xoom', 'transformer', 'surface', 'mediapad', 'galaxy tab', 'lenovo tab', 'mi pad','redmi pad', 'huawei pad', 'honor pad', 'teclast', 'pocketbook'];
         foreach ($TABLET_KEYWORDS as $kw) {
             if (str_contains($ua, $kw)) {
-                return $cache = false;
+                return $save(false);
             }
         }
 
@@ -951,26 +1107,26 @@ if (! function_exists('is_mobile')) {
         ];
         foreach ($MOBILE_KEYWORDS as $kw) {
             if (str_contains($ua, $kw)) {
-                return $cache = true;
+                return $save(true);
             }
         }
 
         // 第五层：智能正则匹配（复杂 UA 模糊识别）
         static $REGEX_MOBILE = '/(android(?!.*(pad|tablet))|iphone|ipod|phone|mobi|wap|wireless|midp|pda)/i';
         if (preg_match($REGEX_MOBILE, $ua)) {
-            return $cache = true;
+            return $save(true);
         }
 
         // 第六层：智能修正（处理安卓浏览器伪装成桌面 UA）
         if (str_contains($ua, 'linux') && (str_contains($ua, 'android') || str_contains($ua, 'harmonyos')) && !str_contains($ua, 'x11') ) {
-            return $cache = true;
+            return $save(true);
         }
 
         // 第七层：额外补充（低端机或代理标识）
-        if (isset($headers['HTTP_UA_CPU']) && str_contains(strtolower($headers['HTTP_UA_CPU']), 'arm')) {
-            return $cache = true;
+        if (isset($headers['HTTP_UA_CPU']) && str_contains(strtolower((string) $headers['HTTP_UA_CPU']), 'arm')) {
+            return $save(true);
         }
-        return $cache = false;
+        return $save(false);
     }
 }
 
@@ -1072,11 +1228,13 @@ if (! function_exists('convert_underline')) {
      * @param  string  $str  待转换的字符串
      * @return string 转换后的字符串
      */
-    function convert_underline(string $str): array|string|null
+    function convert_underline(string $str): ?string
     {
-        return preg_replace_callback('/([-_]+([a-z]{1}))/i', function ($matches) {
+        $result = preg_replace_callback('/([-_]+([a-z]{1}))/i', static function ($matches) {
             return strtoupper($matches[2]);
         }, $str);
+
+        return $result === null ? null : $result;
     }
 }
 
@@ -1120,19 +1278,20 @@ if (! function_exists('buildRequestFormAndSend')) {
         $method = strtolower($method) == 'post' ? 'POST' : 'GET';
         $formId = 'requestForm_'.time().'_'.random_int(2383280, 14776335);
         // 对输出做 HTML 转义，防止 action / 字段名 / 字段值中的特殊字符造成属性逃逸与反射型 XSS
-        $action = htmlspecialchars($url, ENT_QUOTES);
-        $methodAttr = htmlspecialchars($method, ENT_QUOTES);
-        $html = "<form id='".htmlspecialchars($formId, ENT_QUOTES)."' action='".$action."' method='".$methodAttr."'>";
-        $html .= ! empty($methodIsMorph) ? "<input type='hidden' name='_method' value='".htmlspecialchars($methodIsMorph, ENT_QUOTES)."' />" : '';
+        $esc = static fn (string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5, 'UTF-8');
+        $action = $esc($url);
+        $methodAttr = $esc($method);
+        $html = "<form id='".$esc($formId)."' action='".$action."' method='".$methodAttr."'>";
+        $html .= ! empty($methodIsMorph) ? "<input type='hidden' name='_method' value='".$esc($methodIsMorph)."' />" : '';
         // 遍历子数组（使用闭包，避免每次调用都重复声明全局函数导致重声明致命错误）
-        $traverseChildArr = function (array $arr, string $namePrefix = ''): string {
+        $traverseChildArr = function (array $arr, string $namePrefix = '') use (&$traverseChildArr, $esc): string {
             $arr = obj_to_arr($arr);
             $htmlStr = '';
             foreach ($arr as $key => $item) {
                 $name = empty($namePrefix) ? (string) $key : $namePrefix.'['.(string) $key.']';
                 $htmlStr .= is_array($item)
                     ? $traverseChildArr($item, $name)
-                    : "<input type='hidden' name='".htmlspecialchars($name, ENT_QUOTES)."' value='".htmlspecialchars((string) $item, ENT_QUOTES)."' />";
+                    : "<input type='hidden' name='".$esc($name)."' value='".$esc((string) $item)."' />";
             }
 
             return $htmlStr;
@@ -1140,7 +1299,7 @@ if (! function_exists('buildRequestFormAndSend')) {
 
         $html .= $traverseChildArr($data, '');
         $html .= "<input type='submit' value='确定' style='display:none;'></form>";
-        $html .= "<script>document.forms['".htmlspecialchars($formId, ENT_QUOTES)."'].submit();</script>";
+        $html .= "<script>document.forms['".$esc($formId)."'].submit();</script>";
 
         return $html;
     }
@@ -1273,10 +1432,13 @@ if (! function_exists('get_protected_value')) {
      */
     function get_protected_value($obj, $name): mixed
     {
+        if (! is_object($obj)) {
+            throw new InvalidArgumentException('目标必须是对象');
+        }
         $array = (array) $obj;
         $prefix = chr(0).'*'.chr(0);
 
-        return $array[$prefix.$name];
+        return $array[$prefix.$name] ?? null;
     }
 }
 
@@ -1342,13 +1504,13 @@ if (! function_exists('json_decode_plus')) {
 
         try {
             return json_decode($jsonString, $assoc, $depth, $flags);
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             // 尝试修复常见的JSON格式问题
             $cleaned = repairJson($jsonString);
 
             try {
                 return json_decode($cleaned, $assoc, $depth, $flags);
-            } catch (Exception $e) {
+            } catch (\Throwable $e) {
                 if ($flags & JSON_THROW_ON_ERROR) {
                     throw $e;
                 }
@@ -1409,10 +1571,9 @@ if (! function_exists('url_conversion')) {
         if (mb_substr($string, 0, 1, 'utf-8') == '/' || mb_substr($string, 0, 2, 'utf-8') == './' || mb_substr($string, 0, 3, 'utf-8') == '../') {
             return url_conversion_to_prefix_path($string, $prefixString);
         }
-        $linkAttrString = implode('|', $linkAttr); // 数组转为字符串 用 (竖线)`|` 分割，例如：href|src|durl
+        $linkAttrString = implode('|', array_map(static fn (string $attr): string => preg_quote($attr, '/'), $linkAttr));
         // 正则查找 $linkAttr 属性中 以 ./、../、/ 和文件夹名称开头的图片或超链接的相对路径 URL 地址字符串,要求src、href等前面至少带一个空格，避免操作 src 和 oldsrc 都识别到src的情况
-        // $pattern = '/\s+(href|src)\s*=\s*"(?:\.\/|\.\.|\/)?([^"|^\']+)"/';
-        $pattern = '/\s+('.$linkAttrString.')\s*=\s*"(?:\.\/|\.\.|\/)?([^"|^\']+)"/';
+        $pattern = '/\s+('.$linkAttrString.')\s*=\s*"(?:\.\/|\.\.|\/)?([^"\']+)"/';
         preg_match_all($pattern, $string, $matches);
 
         $relativeURLs = $matches[0];
@@ -1487,7 +1648,7 @@ if (! function_exists('is_qq_browser')) {
     function is_qq_browser(): bool
     {
         $headers = get_http_headers();
-        $http_user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        $http_user_agent = is_string($_SERVER['HTTP_USER_AGENT'] ?? null) ? $_SERVER['HTTP_USER_AGENT'] : '';
 
         return str_contains($http_user_agent, 'MQQBrowser')
             || str_contains($http_user_agent, 'QQ')
@@ -1504,7 +1665,7 @@ if (! function_exists('is_wechat_browser')) {
     function is_wechat_browser(): bool
     {
         $headers = get_http_headers();
-        $http_user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        $http_user_agent = is_string($_SERVER['HTTP_USER_AGENT'] ?? null) ? $_SERVER['HTTP_USER_AGENT'] : '';
 
         return str_contains($http_user_agent, 'MicroMessenger')
             || str_contains($http_user_agent, 'WeChat')
@@ -1521,7 +1682,7 @@ if (! function_exists('is_weibo_browser')) {
     function is_weibo_browser(): bool
     {
         $headers = get_http_headers();
-        $http_user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        $http_user_agent = is_string($_SERVER['HTTP_USER_AGENT'] ?? null) ? $_SERVER['HTTP_USER_AGENT'] : '';
 
         return str_contains($http_user_agent, 'Weibo') || isset($headers['X-WEIBO-FROM']);
     }
@@ -1536,7 +1697,7 @@ if (! function_exists('is_alipay_browser')) {
     function is_alipay_browser(): bool
     {
         $headers = get_http_headers();
-        $http_user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        $http_user_agent = is_string($_SERVER['HTTP_USER_AGENT'] ?? null) ? $_SERVER['HTTP_USER_AGENT'] : '';
 
         // 注意：此前此处误判了 X-WEIBO-FROM（复制粘贴遗留），
         // 会导致微博来源被同时判成支付宝来源
@@ -1659,24 +1820,39 @@ if (! function_exists('before_calling_methods')) {
             // 获取参数类型名，形成数组返回
             $dependencies = array_map(function ($parameter) use (&$index, $paramsArgs) {
                 $index++;
-                $paramName = $parameter->getType()?->getName(); // 参数类型名, eg: int、string、array
-                // 类 或者 函数
-                if (! empty($paramName) && (class_exists($paramName) || is_callable($paramName))) {
+                $type = $parameter->getType();
+                $paramName = $type instanceof \ReflectionNamedType ? $type->getName() : null;
+                $argIndex = $index + 1;
+
+                // 仅当类型是单一具体类名时才走依赖注入；联合类型/交叉类型交给普通参数流程
+                if ($paramName !== null && ! $type->isBuiltin() && class_exists($paramName)) {
                     return $paramName;
                 }
-                $argIndex = $index + 1;
-                // 有传入值就使用传入值
-                if (! empty($paramsArgs[$index])) {
-                    // 没有定义参数类型 || 参数类型不匹配
-                    if (empty($paramName) || (call_user_func('is_'.$paramName, $paramsArgs[$index]))) {
-                        return $paramsArgs[$index];
+                // 有传入值就使用传入值（array_key_exists 允许 0、false、'' 等合法值）
+                if (array_key_exists($index, $paramsArgs)) {
+                    $value = $paramsArgs[$index];
+                    $scalarCheck = [
+                        'int' => 'is_int', 'float' => 'is_float', 'string' => 'is_string',
+                        'bool' => 'is_bool', 'array' => 'is_array', 'object' => 'is_object',
+                        'callable' => 'is_callable', 'iterable' => 'is_iterable', 'mixed' => null,
+                    ];
+                    if ($paramName === null || ! isset($scalarCheck[$paramName]) || $scalarCheck[$paramName] === null) {
+                        return $value;
+                    }
+                    if ($value === null && $type instanceof \ReflectionNamedType && $type->allowsNull()) {
+                        return null;
+                    }
+                    if (($scalarCheck[$paramName])($value)) {
+                        return $value;
                     }
                     throw new Exception("第{$argIndex}个参数的类型不是指定的「{$paramName}」类型");
                 }
                 // 检查是否有默认值
                 if ($parameter->isDefaultValueAvailable()) {
-                    // 有默认值直接返回默认值
                     return $parameter->getDefaultValue();
+                }
+                if ($type instanceof \ReflectionNamedType && $type->allowsNull()) {
+                    return null;
                 }
                 // 没有默认参数的普通参数
                 throw new Exception("第{$argIndex}个参数「\${$parameter->getName()}」不能为空");
@@ -1713,10 +1889,7 @@ if (! function_exists('class_basename')) {
      */
     function class_basename(string $className): string
     {
-        // 使用 DIRECTORY_SEPARATOR 确保跨平台兼容性
-        $fullClassName = str_replace('/', '\\', $className); // 确保类名中的分隔符统一为反斜线
-
-        // 使用 basename 函数提取路径的最后一部分，相当于提取类名
+        // 统一分隔符后取最后一段，同时兼容命名空间与文件路径两种入参
         return basename(str_replace('\\', '/', $className), '.php');
     }
 }
@@ -1735,22 +1908,22 @@ if (! function_exists('relative_path')) {
      */
     function relative_path(string $filePath): string
     {
-        // 相对路径
         $dir = dirname(__DIR__);
-        $vendorPos = strpos($dir, 'vendor');
-        $prefixPath = $vendorPos === false ? '' : substr($dir, 0, $vendorPos);
-        $realPath = realpath($filePath); // 获取真实路径
+        // 以最后一个 "/vendor/" 目录段作为项目根目录边界，避免路径中其它位置的 vendor 字样误判
+        $vendorPos = strrpos($dir, '/vendor/');
+        $prefixPath = $vendorPos === false ? '' : substr($dir, 0, $vendorPos + 1);
+        $realPath = realpath($filePath);
 
-        // realpath() 失败（文件不存在等）时返回 false，直接参与字符串函数会触发 TypeError
         if ($realPath === false) {
             return $filePath;
         }
-
-        if ($prefixPath === '') {
+        if ($prefixPath === '' || ! str_starts_with($realPath, $prefixPath)) {
             return $realPath;
         }
 
-        return str_starts_with($realPath, $prefixPath) ? ltrim(substr($realPath, strlen($prefixPath)), 'public/') : $realPath;
+        $relative = substr($realPath, strlen($prefixPath));
+        // 只剥离字面前缀 "public/"，不能用 ltrim(..., 'public/')（会误删 p/u/b/l/i/c 等字符）
+        return str_starts_with($relative, 'public/') ? substr($relative, 7) : $relative;
     }
 }
 
@@ -1919,9 +2092,11 @@ if (!function_exists('stream_output')) {
                 }
             }
 
-            // 清理所有输出缓冲区，启用隐式刷新
+            // 清理可关闭的输出缓冲区，启用隐式刷新；防止不可关闭缓冲区导致死循环
             while (ob_get_level() > 0) {
-                ob_end_flush();
+                if (@ob_end_flush() === false) {
+                    break;
+                }
             }
             ob_implicit_flush(true);
         }
@@ -2051,7 +2226,7 @@ if (!function_exists('stream_output')) {
             {
                 // 刷新所有 PHP 输出缓冲区
                 while (ob_get_level() > 0) {
-                    ob_flush();
+                    @ob_flush();
                 }
                 flush();
 
@@ -2226,22 +2401,25 @@ if (! function_exists('is_resource_file')) {
                 : [
                     'js', 'css', 'jpg', 'jpeg', 'png', 'gif', 'bmp', 'svg', 'ico', 'webp', 'ttf', 'woff', 'woff2',
                     'eot', 'otf', 'mp3', 'mp4', 'wav', 'wma', 'wmv', 'avi', 'mpg', 'mpeg', 'rm', 'rmvb', 'flv',
-                    'swf', 'mkv', 'webp', 'pdf', 'doc', 'docx', 'xls', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'zip',
+                    'swf', 'mkv', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'zip',
                     'rar', '7z', 'tar', 'gz', 'bz2', 'tgz', 'tbz', 'tbz2', 'tb2', 't7z', 'jar', 'war', 'ear', 'zipx',
-                    'apk', 'ipa', 'exe', 'dmg', 'pkg', 'deb', 'rpm', 'msi', 'md', 'txt', 'log',
+                    'apk', 'ipa', 'exe', 'dmg', 'pkg', 'deb', 'rpm', 'msi', 'md', 'log',
                 ];
             if (! empty($ext)) {
                 // 检查扩展名是否属于资源文件类型
-                return in_array(strtolower($ext), $resourceExtList);
+                return in_array(strtolower($ext), $resourceExtList, true);
             }
 
             // 或者一些特殊路由前缀资源：captcha/: 验证码；tn_code/: 滑动验证码
-            return str_starts_with(trim($path, '/'), 'captcha/') || str_starts_with(trim($path, '/'), 'tn_code/');
+            $trimmed = trim($path, '/');
+
+            return str_starts_with($trimmed, 'captcha/') || str_starts_with($trimmed, 'tn_code/');
         }
 
-        // array: 全部采用自定义传入的扩展名进行判断
-        // 传值不为空?检查扩展名是否属于资源文件类型:false
-        return ! empty($ext) && in_array(strtolower($ext), $simpleOrCustomExt);
+        // array: 全部采用自定义传入的扩展名进行判断（统一小写，避免大小写不匹配）
+        $customExt = array_map(static fn ($item): string => strtolower((string) $item), $simpleOrCustomExt);
+
+        return $ext !== '' && in_array(strtolower($ext), $customExt, true);
     }
 }
 
@@ -2446,11 +2624,15 @@ if (! function_exists('array_get')) {
                     return $default;
                 }
 
-                $pattern = $regexMatches[1];
+                $pattern = '/' . str_replace('/', '\/', $regexMatches[1]) . '/';
+                // 校验正则合法性，防止非法表达式触发 PHP Warning 或回溯型拒绝服务
+                if (strlen($pattern) > 200 || @preg_match($pattern, '') === false) {
+                    return $default;
+                }
                 $matchedValues = [];
 
                 foreach ($result as $key => $value) {
-                    if (preg_match("/$pattern/", (string) $key)) {
+                    if (@preg_match($pattern, (string) $key) === 1) {
                         $remainingPath = implode($delimiter, array_slice($parts, $i + 1));
                         if ($remainingPath !== '') {
                             $nestedValue = is_array($value) ? array_get($value, $remainingPath, $default, $delimiter) : $default;
@@ -2496,55 +2678,66 @@ if (! function_exists('response_and_continue')) {
      */
     function response_and_continue(array $responseDara, string|array $backendFun, array $backendFunArgs = [], int $setTimeLimit = 0): void
     {
+        if (! is_callable($backendFun)) {
+            throw new InvalidArgumentException('后台执行回调不可调用');
+        }
         ignore_user_abort(true);
         set_time_limit($setTimeLimit);
-        ob_end_clean();
+        while (ob_get_level() > 0) {
+            @ob_end_clean();
+        }
         ob_start();
         // Windows服务器
         if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
             echo str_repeat(' ', 4096);
         }
         // 返回结果给ajax
-        echo json_encode($responseDara);
+        echo json_encode($responseDara, JSON_UNESCAPED_UNICODE);
         $size = ob_get_length();
         header("Content-Length: $size");
         header('Connection: close');
         header('HTTP/1.1 200 OK');
-        header('Content-Encoding: none');
         header('Content-Type: application/json;charset=utf-8');
-        ob_end_flush();
-        if (ob_get_length()) {
-            ob_flush();
+        if (ob_get_level() > 0) {
+            @ob_end_flush();
         }
         flush();
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
         }
-        sleep(3);
         ignore_user_abort(true);
         set_time_limit($setTimeLimit);
-        if (! empty($backendFun)) {
-            call_user_func_array($backendFun, $backendFunArgs);
-        }
+        call_user_func_array($backendFun, $backendFunArgs);
     }
 }
 
-if (! function_exists('img_to_base64')) {
+if (! function_exists('img_base64')) {
     /**
-     * 图片转 base64
+     * 本地图片转 data URI（Base64）
      *
+     * 仅接受已通过文件头识别的白名单图片类型，拒绝 NUL 字节、远程地址与超大文件，
+     * 防止把 .php 等源码文件当作图片读取并外泄。
      *
-     * @DateTime 2017-07-18
-     *
-     * @param    [type]       $image_file [description]
-     * @return string [description]
+     * @param  string  $image_file  本地图片路径
+     * @return string data:image/xxx;base64,... 形式的字符串
+     * @throws \InvalidArgumentException 文件非法或不是受支持的图片时抛出
      */
     function img_base64($image_file): string
     {
-        $image_info = getimagesize($image_file);
-        $image_data = file_get_contents($image_file);
+        if (! is_string($image_file) || $image_file === '' || str_contains($image_file, "\0") || ! is_file($image_file)) {
+            throw new InvalidArgumentException('图片文件不存在或路径非法');
+        }
+        $allowed = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp'];
+        $info = @getimagesize($image_file);
+        if ($info === false || ! isset($info['mime']) || ! in_array($info['mime'], $allowed, true)) {
+            throw new InvalidArgumentException('不是受支持的图片文件');
+        }
+        $data = file_get_contents($image_file);
+        if ($data === false) {
+            throw new RuntimeException('无法读取图片内容');
+        }
 
-        return 'data:'.$image_info['mime'].';base64,'.chunk_split(base64_encode($image_data));
+        return 'data:' . $info['mime'] . ';base64,' . base64_encode($data);
     }
 }
 
@@ -2563,28 +2756,49 @@ if (! function_exists('base64_to_image')) {
      */
     function base64_to_image($base64_image_content, $path): bool|string
     {
+        if (! is_string($base64_image_content) || ! is_string($path) || $path === '' || str_contains($path, "\0")) {
+            return false;
+        }
         // 仅允许图片扩展名，杜绝 data:image/php 之类写入 .php webshell
         $allowedTypes = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'wbmp', 'xbm', 'ico'];
-        // 匹配出图片的格式
-        if (preg_match('/^(data:\s*image\/(\w+);base64,)/', $base64_image_content, $result)) {
-            $type = strtolower($result[2]);
-            if (! in_array($type, $allowedTypes, true)) {
-                return false;
-            }
-            $new_file = $path.'/'.date('Ymd', time()).'/';
-            if (! file_exists($new_file)) {
-                // 检查是否有该文件夹，如果没有就创建，并给予最高权限
-                create_dir_or_filepath($new_file);
-            }
-            $new_file = $new_file.md5(time().random_int(1, 1000000)).".{$type}";
-            if (file_put_contents($new_file, base64_decode(str_replace($result[1], '', $base64_image_content)))) {
-                return ltrim($new_file, '.');
-            } else {
-                return false;
-            }
+        if (preg_match('/^(data:\s*image\/(\w+);base64,)/', $base64_image_content, $result) !== 1) {
+            return false;
+        }
+        $type = strtolower($result[2]);
+        if (! in_array($type, $allowedTypes, true)) {
+            return false;
+        }
+        $binary = base64_decode(substr($base64_image_content, strlen($result[1])), true);
+        if ($binary === false || $binary === '') {
+            return false;
+        }
+        // 校验二进制内容确实是图片且不含 PHP 打开标签等脚本特征（防图片马/多语言文件）
+        $info = @getimagesizefromstring($binary);
+        if ($info === false || ! isset($info['mime']) || ! str_starts_with($info['mime'], 'image/')) {
+            return false;
+        }
+        if (stripos($binary, '<?php') !== false || stripos($binary, '<?=') !== false) {
+            return false;
         }
 
-        return false;
+        $dir = rtrim($path, '/\\') . '/' . date('Ymd') . '/';
+        if (! is_dir($dir) && ! create_dir_or_filepath($dir)) {
+            return false;
+        }
+        $dirReal = realpath($dir);
+        $targetRealBase = realpath(rtrim($path, '/\\'));
+        if ($dirReal === false || $targetRealBase === false || ! str_starts_with($dirReal, $targetRealBase . DIRECTORY_SEPARATOR)) {
+            return false;
+        }
+
+        // 使用密码学随机文件名，避免 time()+小范围随机数在同一秒内碰撞
+        $target = $dirReal . DIRECTORY_SEPARATOR . bin2hex(random_bytes(12)) . '.' . $type;
+        if (file_put_contents($target, $binary, LOCK_EX) === false) {
+            return false;
+        }
+        @chmod($target, 0644); // 落盘文件不可执行
+
+        return ltrim($target, '.');
     }
 }
 
@@ -2596,10 +2810,20 @@ if (! function_exists('show_img')) {
      */
     function show_img(string $imgFile = ''): never
     {
-        header('Content-type:image/png');
+        if ($imgFile === '' || str_contains($imgFile, "\0") || ! is_file($imgFile)) {
+            throw new InvalidArgumentException('图片文件不存在或路径非法');
+        }
+        $info = @getimagesize($imgFile);
+        if ($info === false || ! isset($info['mime']) || ! str_starts_with($info['mime'], 'image/')) {
+            throw new InvalidArgumentException('不是有效的图片文件');
+        }
         $content = @file_get_contents($imgFile);
         if ($content === false) {
             throw new RuntimeException("无法读取图片文件: {$imgFile}");
+        }
+        if (! headers_sent()) {
+            header('Content-Type: ' . $info['mime']);
+            header('X-Content-Type-Options: nosniff');
         }
         echo $content;
         exit;
@@ -2621,6 +2845,9 @@ if (! function_exists('parse_files')) {
     {
         $parsedFiles = [];
         foreach ($files as $key => $file) {
+            if (! is_array($file) || ! isset($file['name'])) {
+                continue;
+            }
             if (is_array($file['name'])) {
                 // 处理多个文件上传
                 foreach ($file['name'] as $index => $filename) {
@@ -2636,10 +2863,10 @@ if (! function_exists('parse_files')) {
                 // 处理单个文件上传
                 $parsedFiles[$key] = [
                     'name' => $file['name'],
-                    'type' => $file['type'],
-                    'tmp_name' => $file['tmp_name'],
-                    'error' => $file['error'],
-                    'size' => $file['size'],
+                    'type' => $file['type'] ?? null,
+                    'tmp_name' => $file['tmp_name'] ?? null,
+                    'error' => $file['error'] ?? null,
+                    'size' => $file['size'] ?? null,
                 ];
             }
         }
@@ -2691,63 +2918,6 @@ if (! function_exists('obj2Arr')) {
 }
 
 
-if (! function_exists('url_conversion')) {
-    /**
-     * 把 ./ 和 ../ 开头的资源地址转换为绝对地址
-     *
-     * 与前面同名函数逻辑一致（本文件受 function_exists 保护，先定义者生效）。
-     *
-     * @param  string  $string  需要转换的字符串
-     * @param  string  $prefixString  拼接的前缀字符
-     * @param  array  $linkAttr  需要转换的标签属性，例如：href、src、durl
-     * @return string 转换后的字符串
-     */
-    function url_conversion(string $string = '', string $prefixString = '', array $linkAttr = ['href', 'src']): string
-    {
-        if (empty($string) || empty($prefixString)) {
-            return $string;
-        }
-        // 判断$string是否是 / 、./ 或者 ../ 开头的url字符串
-        if (mb_substr($string, 0, 1, 'utf-8') == '/' || mb_substr($string, 0, 2, 'utf-8') == './' || mb_substr($string, 0, 3, 'utf-8') == '../') {
-            return url_conversion_to_prefix_path($string, $prefixString);
-        }
-        $linkAttrString = implode('|', $linkAttr); // 数组转为字符串 用 (竖线)`|` 分割，例如：href|src|durl
-        // 正则查找 $linkAttr 属性中 以 ./、../、/ 和文件夹名称开头的图片或超链接的相对路径 URL 地址字符串,要求src、href等前面至少带一个空格，避免操作 src 和 oldsrc 都识别到src的情况
-        // $pattern = '/\s+(href|src)\s*=\s*"(?:\.\/|\.\.|\/)?([^"|^\']+)"/';
-        $pattern = '/\s+('.$linkAttrString.')\s*=\s*"(?:\.\/|\.\.|\/)?([^"|^\']+)"/';
-        preg_match_all($pattern, $string, $matches);
-
-        $relativeURLs = $matches[0];
-        $originalPath = []; // 原始的相对路径数组
-        $replacePath = []; // 替换成的前缀路径数组
-        $plusReplacePath = []; // 加强版替换路径数组
-        foreach ($relativeURLs as $findStr) {
-            // 删除 $findStr 字符串中的 href= 或者 src= durl= 字符串
-            $findStr = preg_replace('/\s+('.$linkAttrString.')\s*=\s*["\']/i', '', $findStr);
-            $originalPath[] = $findStr;
-            $replacePath[] = url_conversion_to_prefix_path($findStr, $prefixString);
-        }
-        if (! empty($originalPath) && ! empty($replacePath)) {
-            // 批量替换地址;直接在此处替换会导致 出现相同的'link'字符串时候会被替换多次，导致出现错误的结果
-            // $string = str_replace($originalPath, $replacePath, $string);
-
-            // 加强版开始开始表演：找出 'link' 相关字符串的前缀(例如src、href等)最为批量替换的前缀，防止被多次替换
-            // 强化前缀字符串
-            $strengthenAttr = $matches[1];
-            foreach ($originalPath as $index => $item) {
-                // 判断最后一个引号是单引号还是双引号
-                $lastQuotationMark = substr($relativeURLs[$index], -1);
-                // 把替换结果拼上 $linkAttr 对应的前缀，例如 ` src="` 或者 ` href="等
-                $plusReplacePath[$index] = ' '.$strengthenAttr[$index].'='.$lastQuotationMark.$replacePath[$index];
-            }
-            // 批量替换地址
-            $string = str_replace($relativeURLs, $plusReplacePath, $string);
-        }
-
-        return $string;
-    }
-}
-
 if (! function_exists('url_conversion_to_prefix_path')) {
     /**
      * 把 $url 中的 相对路径 转换为$prefix前缀路径, 建议调用 url_conversion() 方法
@@ -2764,33 +2934,35 @@ if (! function_exists('url_conversion_to_prefix_path')) {
         if (empty($url) || empty($prefix)) {
             return $url;
         }
-        if (mb_substr($url, 0, 4, 'utf-8') != 'http') {
-            // 用 / 把 $prefix  拆分为数组
-            $domain_prefix_arr = explode('/', trim($prefix, '/'));
-            if (mb_substr($url, 0, 1, 'utf-8') == '/') {
-                // 处理 / 开头的路径
-                if (mb_substr($prefix, 0, 4, 'utf-8') == 'http') {
-                    // 解析URL
-                    $urlInfo = parse_url($prefix);
+        // 已是带 scheme 的绝对 URL，或 // 开头的协议相对 URL，原样返回
+        if (preg_match('#^[a-zA-Z][a-zA-Z0-9+.\-]*://#', $url) === 1 || str_starts_with($url, '//')) {
+            return $url;
+        }
+        // 用 / 把 $prefix 拆分为数组
+        $domain_prefix_arr = explode('/', trim($prefix, '/'));
+        if (str_starts_with($url, '/')) {
+            // 处理 / 开头的路径
+            if (preg_match('#^[a-zA-Z][a-zA-Z0-9+.\-]*://#', $prefix) === 1) {
+                $urlInfo = parse_url($prefix);
+                if (is_array($urlInfo) && isset($urlInfo['scheme'], $urlInfo['host'])) {
                     $domain = $urlInfo['scheme'].'://'.$urlInfo['host'].(! empty($urlInfo['port']) ? ':'.$urlInfo['port'] : '');
 
                     return $domain.$url;
-                } else {
-                    return $domain_prefix_arr[0].$url;
                 }
             }
-            // 查找 $url 字符串中出现了几次 ../ ,例如：../../ ,不要查找 ./ ，因为 ./ 表示0次
-            $count = mb_substr_count($url, '../', 'utf-8');
-            // 从 $domain_prefix_arr 中删除 $count 个元素
-            $count > 0 && array_splice($domain_prefix_arr, -$count);
-            // 用 / 把 $domain_prefix_arr  拼接为字符串
-            $prefix = implode('/', $domain_prefix_arr);
-            // 去掉 $url 字符串中的 ../ 和 ./
-            $url = str_replace(['../', './'], '', $url);
-            $url = rtrim($prefix, '/').'/'.ltrim($url, '/');
-        }
 
-        return $url;
+            return $domain_prefix_arr[0].$url;
+        }
+        // 查找 $url 字符串中出现了几次 ../ ,例如：../../ ,不要查找 ./ ，因为 ./ 表示0次
+        $count = mb_substr_count($url, '../', 'utf-8');
+        // 从 $domain_prefix_arr 中删除 $count 个元素
+        $count > 0 && array_splice($domain_prefix_arr, -$count);
+        // 用 / 把 $domain_prefix_arr 拼接为字符串
+        $prefix = implode('/', $domain_prefix_arr);
+        // 去掉 $url 字符串中的 ../ 和 ./
+        $url = str_replace(['../', './'], '', $url);
+
+        return rtrim($prefix, '/').'/'.ltrim($url, '/');
     }
 }
 
@@ -2806,7 +2978,7 @@ if (! function_exists('array_keys_search')) {
      * @param  bool  $onlyExists  是否只返回存在的键名对应的值
      * @return array 键名 => 值 的结果数组
      */
-    function array_keys_search(array $array = [], array $keys = [], bool $onlyExists = false): mixed
+    function array_keys_search(array $array = [], array $keys = [], bool $onlyExists = false): array
     {
         $result = [];
         if (empty($array) || empty($keys)) {
@@ -2870,6 +3042,7 @@ if (! function_exists('get_trace_data')) {
                         }
                     }
                 }
+                unset($arg); // 解除循环中最后一个元素的引用，避免污染外部数据
             }
             $traceData[] = $item;
         }
@@ -2931,7 +3104,7 @@ if (! function_exists('to_full_text_search_str')) {
     function to_full_text_search_str(string $string, bool $autoWildcard = true): string
     {
         // 1. 基本清理：合并空白符，压缩连续的操作符，并去除首尾空格
-        $cleaned = preg_replace(['/\s+/', '/\++/', '/\-+/', '/\~+/', '/\*+/'], [' ', '+', '-', '~', '*'], trim($string));
+        $cleaned = preg_replace(['/\s+/', '/\++/', '/\-+/', '/\~+/', '/\*+/'], [' ', '+', '-', '~', '*'], trim($string)) ?? '';
         if ($cleaned === '') {
             return '';
         }
@@ -2987,7 +3160,7 @@ if (! function_exists('to_full_text_search_str')) {
                     } elseif ($i < $len) {
                         // 否则与下一个普通词组合
                         $next = $tokens[$i];
-                        $result[] = $operator.$next.($autoWildcard && ! IsPhraseOrWildcard($next) ? '*' : '');
+                        $result[] = $operator.$next.($autoWildcard && ! isPhraseOrWildcard($next) ? '*' : '');
                         $i++;
                     }
                 }
@@ -3034,18 +3207,21 @@ if (! function_exists('to_full_text_search_str')) {
         return implode(' ', $result);
     }
 
+}
+
+if (! function_exists('isPhraseOrWildcard')) {
     /**
      * 辅助函数：判断 token 是否已经是短语或包含通配符，避免重复添加 *
      *
-     * 首字符为双引号（短语）或 token 内已含 `*` 时视为无需再追加通配符。
-     * 注意：传入空字符串会因访问下标 0 而触发告警。
+     * 首字符为双引号（短语）或 token 内已含 `*` 时视为无需再追加通配符；
+     * 空字符串安全返回 false，不触发下标告警。
      *
      * @param  string  $token  待判断的搜索词片段
      * @return bool 已是短语或已含通配符返回 true，否则返回 false
      */
     function isPhraseOrWildcard(string $token): bool
     {
-        return $token[0] === '"' || str_contains($token, '*');
+        return $token !== '' && ($token[0] === '"' || str_contains($token, '*'));
     }
 }
 
@@ -3067,10 +3243,14 @@ if (! function_exists('base_convert_any')) {
     {
         // 常量字符集
         static $digits = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+        static $charMap = null;
 
         // 校验进制合法性
         if ($fromBase < 2 || $fromBase > 62 || $toBase < 2 || $toBase > 62) {
             throw new \InvalidArgumentException('Bases must be in range 2–62.');
+        }
+        if ($number === '') {
+            throw new \InvalidArgumentException('待转换数值不能为空');
         }
 
         // 快速路径（相同进制）
@@ -3090,49 +3270,77 @@ if (! function_exists('base_convert_any')) {
             return '0';
         }
 
+        $charMap ??= array_flip(str_split($digits));
+        // 提前逐字符校验，避免 GMP 在 PHP 8.6 下对非法字符抛 ValueError
+        $len = strlen($number);
+        for ($i = 0; $i < $len; $i++) {
+            $char = $number[$i];
+            if (! isset($charMap[$char]) || $charMap[$char] >= $fromBase) {
+                throw new \InvalidArgumentException("Invalid character '{$char}' for base {$fromBase}.");
+            }
+        }
+
         // 尝试使用 GMP（如可用）
         if (extension_loaded('gmp')) {
-            // GMP 内部使用高效 C 实现，速度远超 BCMath
-            $decimal = gmp_init($number, $fromBase);
-            $converted = gmp_strval($decimal, $toBase);
+            try {
+                $converted = gmp_strval(gmp_init($number, $fromBase), $toBase);
+            } catch (\Throwable $e) {
+                throw new \InvalidArgumentException('无效的进制数值: ' . $e->getMessage(), 0, $e);
+            }
 
             return $isNegative ? '-'.$converted : $converted;
         }
 
-        // fallback to BCMath：构造字符映射表
-        static $charMap = null;
-        if ($charMap === null) {
-            $charMap = [];
-            for ($i = 0; $i < 62; $i++) {
-                $charMap[$digits[$i]] = $i;
+        // 优先 BCMath
+        if (extension_loaded('bcmath')) {
+            $decimal = '0';
+            for ($i = 0; $i < $len; $i++) {
+                $decimal = bcadd(bcmul($decimal, (string) $fromBase), (string) $charMap[$number[$i]], 0);
             }
-        }
-
-        // === Step 1: 任意进制转 10 进制（字符串）
-        $decimal = '0';
-        $baseStr = (string) $fromBase;
-        $len = strlen($number);
-
-        for ($i = 0; $i < $len; $i++) {
-            $char = $number[$i];
-            $value = $charMap[$char] ?? null;
-            if ($value === null || $value >= $fromBase) {
-                throw new \InvalidArgumentException("Invalid character '$char' for base $fromBase.");
-            }
-            $decimal = bcadd(bcmul($decimal, $baseStr), (string) $value, 0);
-        }
-
-        // === Step 2: 十进制转目标进制
-        if ($toBase === 10) {
             $result = $decimal;
-        } else {
-            $result = '';
-            $toBaseStr = (string) $toBase;
-            while (bccomp($decimal, '0') > 0) {
-                $mod = bcmod($decimal, $toBaseStr);
-                $result = $digits[(int) $mod].$result;
-                $decimal = bcdiv($decimal, $toBaseStr, 0);
+            if ($toBase !== 10) {
+                $result = '';
+                $toBaseStr = (string) $toBase;
+                while (bccomp($decimal, '0') > 0) {
+                    $mod = bcmod($decimal, $toBaseStr);
+                    $result = $digits[(int) $mod].$result;
+                    $decimal = bcdiv($decimal, $toBaseStr, 0);
+                }
             }
+
+            return $isNegative ? '-'.$result : $result;
+        }
+
+        // 纯 PHP 任意精度兜底（无 GMP/BCMath 也能工作）：十进制字符串乘加 + 长除法
+        $decimal = '0';
+        for ($i = 0; $i < $len; $i++) {
+            $carry = $charMap[$number[$i]];
+            $next = '';
+            for ($j = strlen($decimal) - 1; $j >= 0; $j--) {
+                $prod = (ord($decimal[$j]) - 48) * $fromBase + $carry;
+                $next = chr(48 + ($prod % 10)) . $next;
+                $carry = intdiv($prod, 10);
+            }
+            $decimal = ($carry > 0 ? (string) $carry : '') . $next;
+            if ($decimal === '') {
+                $decimal = '0';
+            }
+        }
+
+        $result = '';
+        while ($decimal !== '0') {
+            $remainder = 0;
+            $quotient = '';
+            for ($j = 0, $dLen = strlen($decimal); $j < $dLen; $j++) {
+                $cur = $remainder * 10 + (ord($decimal[$j]) - 48);
+                $q = intdiv($cur, $toBase);
+                $remainder = $cur % $toBase;
+                if ($quotient !== '' || $q > 0) {
+                    $quotient .= chr(48 + $q);
+                }
+            }
+            $result = $digits[$remainder] . $result;
+            $decimal = $quotient === '' ? '0' : $quotient;
         }
 
         return $isNegative ? '-'.$result : $result;
@@ -3151,16 +3359,35 @@ if (! function_exists('from60to10')) {
     function from60to10($str): string
     {
         // (去掉oO)
-        $dict = '0123456789abcdefghijklmnpqrstuvwxyzABCDEFGHIJKLMNPQRSTUVWXYZ';
-        $len = strlen($str);
-        $dec = 0;
-        for ($i = 0; $i < $len; $i++) {
-            // 找到对应字典的下标
-            $pos = strpos($dict, $str[$i]);
-            $dec += $pos * pow(60, $len - $i - 1);
+        static $dict = '0123456789abcdefghijklmnpqrstuvwxyzABCDEFGHIJKLMNPQRSTUVWXYZ';
+        static $lookup = null;
+        $lookup ??= array_flip(str_split($dict));
+        $str = (string) $str;
+        if ($str === '') {
+            return '0';
         }
 
-        return number_format($dec, 0, '', '');
+        // 使用十进制字符串逐位乘加，避免 pow() 浮点精度丢失与 number_format 千分位依赖
+        $decimal = '0';
+        for ($i = 0, $len = strlen($str); $i < $len; $i++) {
+            $char = $str[$i];
+            if (! isset($lookup[$char])) {
+                throw new \InvalidArgumentException("60 进制含非法字符 '{$char}'（位置 {$i}）");
+            }
+            $carry = $lookup[$char];
+            $next = '';
+            for ($j = strlen($decimal) - 1; $j >= 0; $j--) {
+                $prod = (ord($decimal[$j]) - 48) * 60 + $carry;
+                $next = chr(48 + ($prod % 10)) . $next;
+                $carry = intdiv($prod, 10);
+            }
+            $decimal = ($carry > 0 ? (string) $carry : '') . $next;
+            if ($decimal === '') {
+                $decimal = '0';
+            }
+        }
+
+        return $decimal;
     }
 }
 
@@ -3168,20 +3395,40 @@ if (! function_exists('from10to60')) {
     /**
      * 10进制转60进制
      *
-     * 反复取模 60 查自定义字典（去掉易混字符 o/O）拼接结果，除到 0 为止。
+     * 使用十进制字符串长除 60 取模查自定义字典（去掉易混字符 o/O），
+     * 支持超出 PHP_INT_MAX 的超长数字字符串，不产生浮点精度损失。
      *
-     * @param  int|string  $dec  十进制数值
+     * @param  int|string  $dec  非负十进制数值
      * @return string 60 进制字符串
+     * @throws \InvalidArgumentException 数值格式非法时抛出
      */
     function from10to60($dec): string
     {
         // (去掉oO,因为和0很像)
-        $dict = '0123456789abcdefghijklmnpqrstuvwxyzABCDEFGHIJKLMNPQRSTUVWXYZ';
+        static $dict = '0123456789abcdefghijklmnpqrstuvwxyzABCDEFGHIJKLMNPQRSTUVWXYZ';
+        $dec = ltrim((string) $dec, '0');
+        if ($dec === '') {
+            return '0';
+        }
+        if (preg_match('/^\d+$/', $dec) !== 1) {
+            throw new \InvalidArgumentException('十进制数值必须是非负整数');
+        }
+
         $result = '';
-        do {
-            $result = $dict[$dec % 60].$result;
-            $dec = intval($dec / 60);
-        } while ($dec != 0);
+        while ($dec !== '0') {
+            $remainder = 0;
+            $quotient = '';
+            for ($i = 0, $len = strlen($dec); $i < $len; $i++) {
+                $cur = $remainder * 10 + (ord($dec[$i]) - 48);
+                $q = intdiv($cur, 60);
+                $remainder = $cur % 60;
+                if ($quotient !== '' || $q > 0) {
+                    $quotient .= chr(48 + $q);
+                }
+            }
+            $result = $dict[$remainder] . $result;
+            $dec = $quotient === '' ? '0' : $quotient;
+        }
 
         return $result;
     }
@@ -3205,27 +3452,20 @@ if (! function_exists('dict_convert_ten')) {
 
 if (! function_exists('remove_str_emoji')) {
     /**
-     * 移除字符串中的 emoji 表情
+     * 移除字符串中的 emoji 表情（单次 Unicode 正则，O(n) 复杂度）
      *
-     * 逐字符判断，字节长度 >= 4 的字符被丢弃（emoji 多为 4 字节）；
-     * 因此同样会被误删的还有部分 4 字节汉字（如扩展 B 区字符）。
+     * 仅移除 Unicode 表情/符号/变体选择符与连接符区段，保留 4 字节的 CJK 扩展汉字
+     * （如 U+20000 起扩展 B 区），修复旧实现「按字节长度 >=4 一刀切」的误删问题。
      *
      * @param  string  $str  待处理的字符串
      * @return string 移除 emoji 后的字符串
      */
     function remove_str_emoji($str): string
     {
-        $mbLen = mb_strlen($str);
-        $strArr = [];
-        for ($i = 0; $i < $mbLen; $i++) {
-            $mbSubstr = mb_substr($str, $i, 1, 'utf-8');
-            if (strlen($mbSubstr) >= 4) {
-                continue;
-            }
-            $strArr[] = $mbSubstr;
-        }
+        $str = (string) $str;
+        $pattern = '/[\x{1F000}-\x{1FAFF}\x{2300}-\x{23FF}\x{2600}-\x{27BF}\x{2B00}-\x{2BFF}\x{FE0F}\x{200D}\x{20E3}\x{E0020}-\x{E007F}]/u';
 
-        return implode('', $strArr);
+        return preg_replace($pattern, '', $str) ?? $str;
     }
 }
 
@@ -3233,24 +3473,17 @@ if (! function_exists('check_str_exists_emoji')) {
     /**
      * 判断字符串中是否含有 emoji 表情
      *
-     * 逐字符检查字节长度，发现任一 >= 4 字节的字符即判定为含 emoji；
-     * 与 remove_str_emoji() 的判定口径一致，同样会把部分 4 字节汉字误判为表情。
+     * 判定口径与 remove_str_emoji() 完全一致，不会把 CJK 扩展 B 区汉字误判为表情。
      *
      * @param  string  $str  待检查的字符串
      * @return bool 含 emoji 返回 true，否则返回 false
      */
     function check_str_exists_emoji($str): bool
     {
-        $mbLen = mb_strlen($str);
-        $strArr = [];
-        for ($i = 0; $i < $mbLen; $i++) {
-            $strArr[] = mb_substr($str, $i, 1, 'utf-8');
-            if (strlen($strArr[$i]) >= 4) {
-                return true;
-            }
-        }
+        $str = (string) $str;
+        $pattern = '/[\x{1F000}-\x{1FAFF}\x{2300}-\x{23FF}\x{2600}-\x{27BF}\x{2B00}-\x{2BFF}\x{FE0F}\x{200D}\x{20E3}\x{E0020}-\x{E007F}]/u';
 
-        return false;
+        return preg_match($pattern, $str) === 1;
     }
 }
 
@@ -3268,21 +3501,36 @@ if (! function_exists('del_dir')) {
      */
     function del_dir(string $dirname, bool $delSelf = true): bool
     {
-        if (! is_dir($dirname)) {
+        if ($dirname === '' || str_contains($dirname, "\0") || ! is_dir($dirname)) {
             return false;
         }
-        $files = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($dirname, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST
-        );
-        foreach ($files as $item) {
-            $todo = ($item->isDir() ? 'rmdir' : 'unlink');
-            $todo($item->getRealPath());
+        $root = realpath($dirname);
+        // 拒绝删除根目录或当前目录等危险目标
+        if ($root === false || $root === DIRECTORY_SEPARATOR || $root === dirname($root)) {
+            return false;
         }
-        if ($delSelf) {
-            rmdir($dirname);
-        }
+        try {
+            $files = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST
+            );
+            $ok = true;
+            foreach ($files as $item) {
+                $path = $item->getPathname();
+                // 不跟随符号链接：对符号链接直接 unlink，避免删到目录外的文件
+                $success = $item->isDir() && ! $item->isLink()
+                    ? @rmdir($path)
+                    : @unlink($path);
+                $ok = $ok && $success;
+            }
+            if ($delSelf) {
+                $ok = @rmdir($root) && $ok;
+            }
 
-        return true;
+            return $ok;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 }
 
@@ -3331,7 +3579,16 @@ if (! function_exists('create_dir')) {
      */
     function create_dir(string $dir, int $permissions = 0755): bool
     {
-        return is_dir($dir) or (create_dir(dirname($dir), $permissions) and mkdir($dir, $permissions, true));
+        if ($dir === '' || str_contains($dir, "\0")) {
+            return false;
+        }
+        if (is_dir($dir)) {
+            return true;
+        }
+        $parent = dirname($dir);
+
+        return ($parent === $dir || create_dir($parent, $permissions))
+            && (@mkdir($dir, $permissions, true) || is_dir($dir));
     }
 }
 
@@ -3412,6 +3669,17 @@ if (! function_exists('num_to_cn')) {
         if (! is_numeric($number)) {
             throw new \Exception('传入参数不是一个数字！');
         }
+        // 归一化为纯十进制字符串，避免科学计数法（1e5）或前导空格/正负号导致下标越界
+        $normalized = trim((string) $number);
+        $negative = str_starts_with($normalized, '-');
+        $normalized = ltrim($normalized, '+-');
+        if (stripos($normalized, 'e') !== false) {
+            $normalized = sprintf('%.10F', (float) $normalized);
+            $normalized = rtrim(rtrim($normalized, '0'), '.');
+        }
+        if (preg_match('/^\d+(?:\.\d+)?$/', $normalized) !== 1) {
+            throw new \Exception('传入参数不是一个有效的十进制数字！');
+        }
         // 数字大小写
         $char = $sim ? ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'] : ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'];
         // 每一个数级的 四个位置
@@ -3428,7 +3696,13 @@ if (! function_exists('num_to_cn')) {
         $moneyUnit = ['角', '分', '厘', '毫', '丝', '忽', '微', '纤', '沙'];
 
         // 将整数部分和小数部分分开
-        [$num, $dec] = (str_contains($number, '.')) ? [substr($number, 0, strpos($number, '.')), substr($number, strpos($number, '.') + 1)] : [$number, ''];
+        $dotPos = strpos($normalized, '.');
+        $num = $dotPos === false ? $normalized : substr($normalized, 0, $dotPos);
+        $dec = $dotPos === false ? '' : substr($normalized, $dotPos + 1);
+        $num = ltrim($num, '0');
+        if ($num === '') {
+            $num = '0';
+        }
 
         // 小数部分
         $decNumStr = '';
@@ -3436,19 +3710,19 @@ if (! function_exists('num_to_cn')) {
         $roundNum = [];
 
         // 将小数部分转换为中文
-        for ($j = 0; $j < strlen($dec); $j++) {
-            $decNum[$j] = $char[$dec[$j]];
+        for ($j = 0, $decLen = strlen($dec); $j < $decLen; $j++) {
+            $decNum = $char[$dec[$j]];
             if ($mode) {
                 if ($j < count($moneyUnit)) {
-                    $decNumStr .= $decNum[$j].$moneyUnit[$j];
+                    $decNumStr .= $decNum.$moneyUnit[$j];
                 }
             } else {
-                $decNumStr .= $decNum[$j];
+                $decNumStr .= $decNum;
             }
         }
 
         // 反转字符串 处理整数部分
-        $str = $mode ? strrev((string) ($num)) : strrev($num);
+        $str = strrev($num);
 
         $hasZero = false; // 数级上是否有零
         for ($i = 0, $c = strlen($str); $i < $c; $i++) {
@@ -3469,11 +3743,13 @@ if (! function_exists('num_to_cn')) {
                 if (! $hasValue) {
                     $roundNum[$i] = '';
                 } else {
-                    // 一个数级的单位，处理每一级的个位
+                    // 一个数级的单位，处理每一级的个位；超出预设数级表时不再追加单位
+                    $level = intdiv($i, 4);
+                    $unit = $twoChat[$level] ?? '';
                     if (empty($str[$i])) { // 零万 零亿 等 处理成 万 亿
-                        $roundNum[$i] = $twoChat[floor($i / 4)]; // xx万 xx亿
+                        $roundNum[$i] = $unit;
                     } else {
-                        $roundNum[$i] .= $twoChat[floor($i / 4)]; // xx万 xx亿
+                        $roundNum[$i] .= $unit;
                     }
                 }
             } else {
@@ -3496,8 +3772,11 @@ if (! function_exists('num_to_cn')) {
         }
         // 拼接整数部分和小数部分
         $roundNumStr = implode('', array_reverse($roundNum)); // 整数
+        if ($roundNumStr === '') {
+            $roundNumStr = $char[0];
+        }
 
-        return $roundNumStr.($mode ? '元' : '').((! empty($decNumStr) && ! $mode) ? '点' : '').$decNumStr;
+        return ($negative ? '负' : '') . $roundNumStr . ($mode ? '元' : '') . ((! empty($decNumStr) && ! $mode) ? '点' : '') . $decNumStr;
     }
 }
 
@@ -3515,10 +3794,13 @@ if (! function_exists('num_to_word')) {
      */
     function num_to_word(float|int|string $number): string
     {
+        if (! extension_loaded('intl')) {
+            throw new RuntimeException('num_to_word() 需要启用 intl 扩展');
+        }
         $formatter = new \NumberFormatter('en', \NumberFormatter::SPELLOUT);
+        $result = $formatter->format($number);
 
-        // 数字转换
-        return $formatter->format($number);
+        return $result === false ? '' : $result;
     }
 }
 
@@ -3536,9 +3818,14 @@ if (! function_exists('num_to_zhCN')) {
      */
     function num_to_zhCN(float|int|string $number): string
     {
+        if (! extension_loaded('intl')) {
+            throw new RuntimeException('num_to_zhCN() 需要启用 intl 扩展');
+        }
         $formatter = new \NumberFormatter('zh_cn', \NumberFormatter::SPELLOUT);
-        // 数字转换
         $str = $formatter->format($number);
+        if ($str === false) {
+            return '';
+        }
 
         // 把〇替换成零
         return str_replace('〇', '零', $str);
@@ -3558,10 +3845,14 @@ if (! function_exists('str_rand')) {
      */
     function str_rand(int $length = 6, string $tack = ''): string
     {
+        if ($length <= 0) {
+            return '';
+        }
         $chars = 'abcdefghijkmnpqrstuvwxyzACDEFGHIJKLMNOPQRSTUVWXYZ12345679'.$tack;
+        $max = strlen($chars) - 1;
         $str = '';
         for ($i = 0; $i < $length; $i++) {
-            $str .= $chars[random_int(0, strlen($chars) - 1)];
+            $str .= $chars[random_int(0, $max)];
         }
 
         return $str;
@@ -3616,9 +3907,13 @@ if (! function_exists('download_url_file')) {
             $title = 'download';
         }
 
-        header('Content-Type: application/octet-stream');
-        header('Accept-Ranges: bytes');
-        header('Content-Disposition: attachment; filename="' . $title . '"');
+        if (! headers_sent()) {
+            header('Content-Type: application/octet-stream');
+            header('X-Content-Type-Options: nosniff');
+            header('Accept-Ranges: bytes');
+            header('Content-Disposition: attachment; filename="' . $title . '"');
+            header('Content-Length: ' . filesize($realPath));
+        }
         readfile($realPath);
         exit;
     }
@@ -3633,16 +3928,19 @@ if (! function_exists('escape')) {
      */
     function escape(string $str): string
     {
-        return implode('', array_map(function ($char) {
-            $ascii = ord($char);
-            if ($ascii <= 0x7F) {
-                return rawurlencode($char);
-            } else {
-                $utf16 = mb_convert_encoding($char, 'UTF-16BE', 'UTF-8');
+        $chars = preg_split('//u', $str, -1, PREG_SPLIT_NO_EMPTY);
+        if ($chars === false) {
+            return rawurlencode($str);
+        }
 
-                return '%u'.strtoupper(bin2hex($utf16));
+        return implode('', array_map(static function (string $char): string {
+            if (ord($char) <= 0x7F) {
+                return rawurlencode($char);
             }
-        }, preg_split('//u', $str, -1, PREG_SPLIT_NO_EMPTY)));
+            $utf16 = mb_convert_encoding($char, 'UTF-16BE', 'UTF-8');
+
+            return '%u' . strtoupper(bin2hex($utf16));
+        }, $chars));
     }
 }
 

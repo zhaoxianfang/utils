@@ -169,6 +169,10 @@ class DataArray implements
      */
     public static function fromQueryString(string $queryString): static
     {
+        // PHP 8.6 起 parse_str() 遇 NUL 字节抛 ValueError，提前拒绝
+        if (str_contains($queryString, "\0")) {
+            throw new \InvalidArgumentException('查询字符串包含非法 NUL 字节');
+        }
         parse_str($queryString, $data);
         return new static($data ?: []);
     }
@@ -687,7 +691,16 @@ class DataArray implements
             return $result;
         }
 
-        // 对于标量值或对象，直接返回
+        // PHP 8.6 起 http_build_query() 遇到对象会发出弃用通知：
+        // Stringable 转字符串，其余对象转为可见属性数组后递归处理
+        if ($data instanceof \Stringable) {
+            return (string) $data;
+        }
+        if (is_object($data)) {
+            return $this->convertToArrayRecursive(get_object_vars($data));
+        }
+
+        // 对于标量值，直接返回
         return $data;
     }
 
@@ -1375,6 +1388,17 @@ class DataArray implements
      *****************************************************************/
 
     /**
+     * 规范化排序标志，规避 PHP 8.6 对 SORT_LOCALE_STRING 的弃用
+     *
+     * SORT_LOCALE_STRING 内部依赖 strcoll()，非二进制安全且受全局 locale 影响；
+     * 统一降级为二进制安全的 SORT_STRING。
+     */
+    private static function normalizeSortFlags(int $flags): int
+    {
+        return $flags === SORT_LOCALE_STRING ? SORT_STRING : $flags;
+    }
+
+    /**
      * 对数组按值进行排序
      *
      * @param int $flags 排序标志
@@ -1382,7 +1406,7 @@ class DataArray implements
      */
     public function sort(int $flags = SORT_REGULAR): static
     {
-        asort($this->data, $flags);
+        asort($this->data, self::normalizeSortFlags($flags));
         return $this;
     }
 
@@ -1394,7 +1418,7 @@ class DataArray implements
      */
     public function rsort(int $flags = SORT_REGULAR): static
     {
-        arsort($this->data, $flags);
+        arsort($this->data, self::normalizeSortFlags($flags));
         return $this;
     }
 
@@ -1406,7 +1430,7 @@ class DataArray implements
      */
     public function ksort(int $flags = SORT_REGULAR): static
     {
-        ksort($this->data, $flags);
+        ksort($this->data, self::normalizeSortFlags($flags));
         return $this;
     }
 
@@ -1418,7 +1442,7 @@ class DataArray implements
      */
     public function krsort(int $flags = SORT_REGULAR): static
     {
-        krsort($this->data, $flags);
+        krsort($this->data, self::normalizeSortFlags($flags));
         return $this;
     }
 
@@ -1517,6 +1541,10 @@ class DataArray implements
      */
     public function filter(?callable $callback = null, int $mode = 0): static
     {
+        // PHP 8.6 起 array_filter() 非法 mode 抛 ValueError，提前校验
+        if (!in_array($mode, [0, ARRAY_FILTER_USE_KEY, ARRAY_FILTER_USE_BOTH], true)) {
+            throw new \InvalidArgumentException('array_filter 模式非法');
+        }
         $callback = $callback ?: fn($value) => (bool)$value;
         $filtered = array_filter($this->data, $callback, $mode);
         return new static($filtered);

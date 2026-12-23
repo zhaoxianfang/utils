@@ -162,12 +162,21 @@ class Curl
      * "Key: value" 的字符串。归一化后按 $isAppend 决定合并还是覆盖，再拼成
      * cURL 需要的 "Key: value" 列表写入 CURLOPT_HTTPHEADER（立即生效）。
      *
-     * @param  array  $header  请求头，如 ['Accept' => 'application/json'] 或 ['Accept: application/json']
-     * @param  bool  $isAppend  为 false 时丢弃已有请求头只保留本次设置，为 true 时合并（同键覆盖）
-     * @param  bool  $setLength  为 true 时按 $httpParams 计算并写入 Content-Length；需先调用 setParams()
+     * @param  array  $header  请求头，推荐关联数组 ['Accept' => 'application/json']；
+     *                         也兼容索引数组 ['Accept: application/json']，冒号后只 split 一次
+     * @param  bool  $isAppend  为 false 时丢弃已有请求头只保留本次设置；为 true 时合并（同名键以新值覆盖）
+     * @param  bool  $setLength  为 true 时按已暂存的 $httpParams 自动计算并写入 Content-Length；
+     *                           需先调用 setParams()，否则写 0；一般无需手动开启（cURL 会自动处理）
      *
-     * @example $http->setHeader(['Content-type' => 'application/json;charset="utf-8"', 'Accept' => 'application/json'])
-     *          $http->setHeader(['Content-type: application/json;charset="utf-8"', 'Accept: application/json'], false)
+     * @example 关联数组（推荐）
+     * ```php
+     * $http->setHeader(['Content-Type' => 'application/json', 'Accept' => 'application/json']);
+     * ```
+     *
+     * @example 索引数组写法，并覆盖之前全部请求头
+     * ```php
+     * $http->setHeader(['Content-Type: application/json', 'Accept: application/json'], false);
+     * ```
      *
      * @return $this
      *
@@ -525,20 +534,61 @@ class Curl
     }
 
     /**
-     * 设置本次请求的参数（GET 查询串或 POST 请求体）
+     * 设置本次请求的参数（请求体 / GET 查询串的编码方式）
      *
-     * 按 $data_type 转换后暂存到 $httpParams，由 get()/post()/put() 等方法在发起
-     * 请求时读取；重复调用会整体覆盖上一次的参数。
-     *   - json：json_encode 成 JSON 字符串，需配合 Content-type: application/json；
-     *   - array：经 obj2Arr() 把对象转为数组后暂存（实际交给 cURL 处理）；
-     *   - string（默认）：http_build_query 生成 a=1&b=2，或按 $excludeZhCN 走不编码值的实现。
+     * 【极易混淆，务必注意】本方法的 $data_type 表示「请求参数如何编码」，
+     * 与 get()/post()/put()/delete()/patch() 的 $data_type（「响应结果如何解析」）
+     * 完全不同，不要混用！例如 setParams($data, 'json') 是发送 JSON，
+     * 而 ->post($url, 'json') 是把响应按 JSON 解析。
      *
-     * @param  array  $params  请求参数，支持一维/多维数组
-     * @param  string  $data_type  参数类型：array|json|string
-     * @param  bool  $excludeZhCN  仅 $data_type=string 时生效；true 时值不做 URL 编码（键仍编码），便于直接阅读中文
-     * @return $this
+     * 三种编码模式对照（$data_type 仅接受 'string'、'json'、'array'，其它值按 'string' 处理）：
+     *  ┌──────────┬───────────────────────────────────────────┬──────────────────────────────────────────────┐
+     *  │ 值       │ 实际发给 cURL 的 CURLOPT_POSTFIELDS/URL    │ 对应 Content-Type / 适用场景                 │
+     *  ├──────────┼───────────────────────────────────────────┼──────────────────────────────────────────────┤
+     *  │ 'string' │ http_build_query() 编码后的字符串 a=1&b=2  │ application/x-www-form-urlencoded（默认）    │
+     *  │          │                                           │ GET 拼到 URL 的 ? 后；POST/PUT 作为表单体    │
+     *  ├──────────┼───────────────────────────────────────────┼──────────────────────────────────────────────┤
+     *  │ 'json'   │ json_encode() 后的 JSON 字符串            │ 必须自行 setHeader(['Content-Type' =>        │
+     *  │          │                                           │ 'application/json']) 声明，否则服务端可能   │
+     *  │          │                                           │ 按表单解析而读不到数据                       │
+     *  ├──────────┼───────────────────────────────────────────┼──────────────────────────────────────────────┤
+     *  │ 'array'  │ 保持数组交给 cURL                         │ multipart/form-data；用于 CURLFile 文件上传  │
+     *  │          │                                           │ 或需要 cURL 自动构造 multipart 的场景        │
+     *  └──────────┴───────────────────────────────────────────┴──────────────────────────────────────────────┘
      *
-     * @example $http->setParams(['abc' => '123'], 'string');
+     * 重复调用会整体覆盖上一次的参数（不合并）；必须在 get()/post() 等方法之前调用。
+     *
+     * @param  array   $params       请求参数，支持一维/多维关联数组；值应为标量或数组，
+     *                               传对象时 'array' 模式会经 obj2Arr() 转换
+     * @param  string  $data_type    参数编码方式：'string'（默认）|'json'|'array'
+     * @param  bool    $excludeZhCN  仅 'string' 模式生效：true 时值不做 URL 编码（键仍编码），
+     *                               便于生成含明文中文的串；注意未编码的中文/空格/& 可能导致
+     *                               HTTP 请求格式不合法，生产环境建议保持 false
+     * @return $this 支持链式调用
+     *
+     * @example 表单 POST（默认，最常用）
+     * ```php
+     * $http->setParams(['name' => '张三', 'age' => 18])->post('https://api.example.com/user');
+     * ```
+     *
+     * @example JSON POST（务必同时设置 Content-Type）
+     * ```php
+     * $http->setHeader(['Content-Type' => 'application/json'])
+     *      ->setParams(['name' => '张三'], 'json')
+     *      ->post('https://api.example.com/user', 'json'); // 此处 'json' 是响应解析方式
+     * ```
+     *
+     * @example GET 查询参数
+     * ```php
+     * $http->setParams(['page' => 1, 'keyword' => 'php'])->get('https://api.example.com/list');
+     * // 实际请求：https://api.example.com/list?page=1&keyword=php
+     * ```
+     *
+     * @example 文件上传（交由 upload() 内部调用，不要自己用 'string' 模式传 CURLFile）
+     * ```php
+     * $http->setParams(['file' => new CURLFile('/tmp/a.jpg'), 'desc' => '封面'], 'array')
+     *      ->post('https://api.example.com/upload');
+     * ```
      *
      * @throws Exception
      */
@@ -546,16 +596,63 @@ class Curl
     {
         $this->initCurl();
         // 支持json数据数据提交
-        if ($data_type == 'json') {
-            $params = json_encode($params);
-        } elseif ($data_type == 'array') {
-            $params = obj2Arr($params);
+        if ($data_type === 'json') {
+            $params = json_encode($params, JSON_UNESCAPED_UNICODE);
+        } elseif ($data_type === 'array') {
+            // 递归转换普通对象为数组，但必须保留 CURLFile 对象，
+            // 否则 curl 无法识别文件字段（旧实现 obj2Arr 会把 CURLFile 展平成数组）
+            $params = self::normalizeArrayParams($params);
         } else {
+            // PHP 8.6 起 http_build_query() 收到对象会触发弃用；先递归规范化为数组/标量
+            $params = self::normalizeQueryParams($params);
             $params = $excludeZhCN ? $this->custom_http_build_query($params) : http_build_query($params, '', '&');
         }
         $this->httpParams = $params;
 
         return $this;
+    }
+
+    /**
+     * 'array' 模式参数规范化：保留 CURLFile 等上传对象，其余对象转为数组
+     */
+    private static function normalizeArrayParams(array $params): array
+    {
+        foreach ($params as $key => $value) {
+            if (is_array($value)) {
+                $params[$key] = self::normalizeArrayParams($value);
+            } elseif ($value instanceof \CURLFile || (class_exists('CURLStringFile') && $value instanceof \CURLStringFile)) {
+                continue;
+            } elseif ($value instanceof \Stringable || is_scalar($value) || $value === null) {
+                continue;
+            } elseif (is_object($value)) {
+                $params[$key] = self::normalizeArrayParams(get_object_vars($value));
+            }
+        }
+
+        return $params;
+    }
+
+    /**
+     * 将请求参数中的对象递归规范化为数组或字符串，兼容 PHP 8.6
+     *
+     * Stringable 对象直接转字符串，普通对象取可见属性后递归处理；
+     * CURLFile 等资源包装对象保持原样（上传场景应使用 'array' 模式）。
+     */
+    private static function normalizeQueryParams(array $params): array
+    {
+        foreach ($params as $key => $value) {
+            if (is_array($value)) {
+                $params[$key] = self::normalizeQueryParams($value);
+            } elseif ($value instanceof \CURLFile) {
+                continue;
+            } elseif ($value instanceof \Stringable || is_scalar($value) || $value === null) {
+                continue;
+            } elseif (is_object($value)) {
+                $params[$key] = self::normalizeQueryParams(get_object_vars($value));
+            }
+        }
+
+        return $params;
     }
 
     /**
@@ -707,13 +804,14 @@ class Curl
      * ? 连接），随后强制启用压缩解码、随机设置浏览器 User-Agent 并发送请求。
      *
      * @param  string  $url  请求地址
-     * @param  string  $data_type  返回数据类型：json(数组)|string(json 字符串)|collection(集合)
+     * @param  string  $data_type  【响应解析方式，非请求参数编码】json(数组，默认)|string(JSON 字符串)|collection(集合)；
+     *                            注意与 setParams() 的 $data_type 含义不同，且响应为纯文本时始终原样返回字符串
      * @return mixed 默认返回解析后的响应体；$responseObject 为 true 时返回当前实例；
      *               传输层出错时直接返回错误数组（见 getError()）
      *
      * Examples:
      * ```
-     * $http->get('http://api.example.com/?a=123&b=456', 'json');
+     * $http->setParams(['a' => 123, 'b' => 456])->get('https://api.example.com/list', 'json');
      * ```
      *
      * @throws Exception
@@ -726,7 +824,7 @@ class Curl
             // 根据 URL 是否已含查询字符串，选择使用 '?' 或 '&' 作为连接符，避免拼接出错误格式
             $glue = str_contains($url, '?') ? '&' : '?';
             if (is_array($this->httpParams)) {
-                $paramString = $glue . http_build_query($this->httpParams);
+                $paramString = $glue . http_build_query(self::normalizeQueryParams($this->httpParams));
             } else {
                 $paramString = $glue . $this->httpParams;
             }
@@ -751,13 +849,16 @@ class Curl
      * 发送空 body。文件上传请改用 upload()，它会把文件包成 CURLFile 后再调用本方法。
      *
      * @param  string  $url  请求地址
-     * @param  string  $data_type  返回数据类型：json(数组)|string(json 字符串)|collection(集合)
+     * @param  string  $data_type  【响应解析方式，非请求体编码】json(数组，默认)|string(JSON 字符串)|collection(集合)；
+     *                            请求体编码由 setParams() 的第二个参数决定
      * @return mixed 默认返回解析后的响应体；$responseObject 为 true 时返回当前实例；
      *               传输层出错时直接返回错误数组（见 getError()）
      *
      * Examples:
      * ```
-     * $http->setParams(['a' => 123], 'json')->post('http://api.example.com/', 'json');
+     * $http->setHeader(['Content-Type' => 'application/json'])
+     *      ->setParams(['a' => 123], 'json')   // 请求体编码为 JSON
+     *      ->post('https://api.example.com/', 'json'); // 响应按 JSON 解析为数组
      * ```
      *
      * @throws Exception
@@ -854,37 +955,42 @@ class Curl
     }
 
     /**
-     * 上传文件
+     * 以 multipart/form-data 上传本地文件
      *
-     * 先把文件包装成 CURLFile（PHP < 5.5 回退为 @路径 写法），与 $params 合并后
-     * 交给 setParams()，再以 POST 方式提交到 $url；返回结果类型与 post() 一致。
+     * 将文件封装为 CURLFile 后与 $params 合并，必须通过 setParams($reqData, 'array')
+     * 保留数组结构交给 cURL 构造 multipart 请求；若误用默认的 'string' 模式，
+     * http_build_query() 会把 CURLFile 当作普通对象展开，导致文件字段为空。
      *
-     * @param  string  $url  上传接口地址
-     * @param  string  $filePath  本地待上传文件的路径，必须存在且可读
-     * @param  string  $name  表单文件字段名，如 file；为空时默认 media
-     * @param  array  $params  随文件一起提交的附加字段，如 description
+     * @param  string  $url       上传接口地址
+     * @param  string  $filePath  本地待上传文件路径，必须存在、可读且不含 NUL 字节
+     * @param  string  $name      表单文件字段名，如 file；为空时默认 media
+     * @param  array   $params    随文件一起提交的附加表单字段，如 ['description' => '封面']
      * @return mixed 解析后的响应体，或 $responseObject 为 true 时的当前实例
+     * @throws Exception 文件不存在、不可读或路径非法时抛出
      *
-     * @throws Exception 文件不存在或不可读时抛出
+     * @example
+     * ```php
+     * $http->upload('https://api.example.com/upload', '/tmp/a.jpg', 'file', ['description' => '封面']);
+     * ```
      */
     public function upload(string $url = '', string $filePath = '', string $name = '', array $params = [])
     {
-        if (! file_exists($filePath) || ! is_readable($filePath)) {
+        if ($filePath === '' || str_contains($filePath, "\0") || ! is_file($filePath) || ! is_readable($filePath)) {
             throw new Exception(sprintf('文件不存在或者不可读: "%s"', $filePath));
         }
-        // return "@{$filename};filename={$postname};type={$mimetype}";
 
         // 上传字段名称；eg: file
-        $name = ! empty($name) ? $name : 'media';
-        if (class_exists('\CURLFile')) {
-            $data = [$name => new CURLFile(realpath($filePath))];
-        } else {
-            $data = [$name => '@'.realpath($filePath)]; // <=5.5
+        $name = $name !== '' ? $name : 'media';
+        $realPath = realpath($filePath);
+        if ($realPath === false) {
+            throw new Exception(sprintf('无法解析文件路径: "%s"', $filePath));
         }
+        $data = [$name => new CURLFile($realPath)];
 
-        $reqData = ! empty($params) ? array_merge($data, $params) : $data;
+        $reqData = $params !== [] ? array_merge($data, $params) : $data;
 
-        $this->setParams($reqData);
+        // 必须使用 'array' 模式，保持 CURLFile 对象不被 http_build_query 展平
+        $this->setParams($reqData, 'array');
 
         return $this->post($url);
     }
@@ -945,6 +1051,14 @@ class Curl
      */
     protected function downloadToFile(string $url, string $filePath, ?int $range): array
     {
+        if ($url === '' || str_contains($url, "\0") || str_contains($filePath, "\0")
+            || preg_match('#^https?://#i', $url) !== 1) {
+            throw new \RuntimeException('仅支持下载 http/https 远程地址，且路径不能含 NUL 字节');
+        }
+        $dangerousExt = ['php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phar', 'cgi', 'pl', 'sh', 'bash', 'exe', 'asp', 'aspx', 'jsp', 'htaccess'];
+        if (in_array(strtolower(pathinfo($filePath, PATHINFO_EXTENSION)), $dangerousExt, true)) {
+            throw new \RuntimeException('拒绝将远程内容写入可执行脚本文件');
+        }
         set_time_limit(0);
         $this->initCurl();
 
@@ -966,6 +1080,7 @@ class Curl
         } finally {
             fclose($fp);
         }
+        @chmod($filePath, 0644); // 落盘文件不可执行
 
         // 文件刚写完，清掉 stat 缓存再取真实大小
         clearstatcache(true, $filePath);
@@ -997,6 +1112,8 @@ class Curl
     {
         $curl = curl_init($url);
         curl_setopt($curl, CURLOPT_NOBODY, true);          // 不取回数据
+        curl_setopt($curl, CURLOPT_TIMEOUT, 10);           // 防止无响应目标长时间挂起
+        curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
         // 默认启用 SSL 证书与主机名验证（与常规请求保持一致），避免中间人攻击（MITM）。
         // 若目标使用自签名证书，请通过 setCaPath() 指定 CA 或显式调用 verifySsl(false)。
         curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, true);
@@ -1180,20 +1297,30 @@ class Curl
             $body = trim($inner);
         } else {
             if (! $this->isJson($body)) {
-                // 判断 等号出现次数
-                $countEqStr = substr_count($body, '=', 0);
-                if ($countEqStr > 0) {
+                // 判断 等号出现次数；PHP 8.6 起 parse_str() 遇 NUL 字节抛 ValueError
+                $countEqStr = substr_count($body, '=');
+                if ($countEqStr > 0 && ! str_contains($body, "\0")) {
                     parse_str($body, $body);
                 }
             }
         }
 
         // 根据 `Content-Type` 解析内容
-        if (stripos($content_type, 'text/xml') !== false || stripos($content_type, 'application/xml') !== false) {
-            // 解析 XML
-            $xmlObject = simplexml_load_string($body, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET);
-            // 将对象转换为 JSON，再转换为数组
-            $body = json_decode(json_encode($xmlObject), true);
+        if (is_string($body) && (stripos($content_type, 'text/xml') !== false || stripos($content_type, 'application/xml') !== false)) {
+            // 禁用外部实体加载，防止 XXE；非法 XML 时保持原文
+            $previous = libxml_use_internal_errors(true);
+            libxml_clear_errors();
+            try {
+                $xmlObject = simplexml_load_string($body, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET);
+                if ($xmlObject !== false && libxml_get_errors() === []) {
+                    $body = json_decode(json_encode($xmlObject), true);
+                }
+            } catch (\Throwable $e) {
+                // 保持原始响应体
+            } finally {
+                libxml_clear_errors();
+                libxml_use_internal_errors($previous);
+            }
         } else {
             // 其他类型
             // json(application/json)、html(text/html)、文本(text/plain) 和其他不需要处理的格式
@@ -1218,7 +1345,7 @@ class Curl
      */
     public function isSuccessful(): mixed
     {
-        return $this->respObjData['success'];
+        return $this->respObjData['success'] ?? null;
     }
 
     /**
@@ -1241,7 +1368,7 @@ class Curl
      */
     public function getStatusCode()
     {
-        return $this->respObjData['http_code'];
+        return $this->respObjData['http_code'] ?? null;
     }
 
     /**
@@ -1254,7 +1381,7 @@ class Curl
      */
     public function getBody()
     {
-        return $this->respObjData['body'];
+        return $this->respObjData['body'] ?? null;
     }
 
     /**
@@ -1272,7 +1399,7 @@ class Curl
             return $this->respObjData['headers'][$key] ?? null;
         }
 
-        return $this->respObjData['headers'];
+        return $this->respObjData['headers'] ?? [];
     }
 
     /**
@@ -1291,7 +1418,7 @@ class Curl
             return $this->respObjData['servers'][$key] ?? null;
         }
 
-        return $this->respObjData['servers'];
+        return $this->respObjData['servers'] ?? [];
     }
 
     /**
@@ -1304,7 +1431,7 @@ class Curl
      */
     public function hasRedirect()
     {
-        return $this->respObjData['servers']['is_redirect'];
+        return $this->respObjData['servers']['is_redirect'] ?? false;
     }
 
     /**
@@ -1317,7 +1444,7 @@ class Curl
      */
     public function getError()
     {
-        return $this->respObjData['error'];
+        return $this->respObjData['error'] ?? [];
     }
 
     /**
@@ -1397,43 +1524,59 @@ class Curl
     }
 
     /**
-     * 异步将远程链接上的内容(图片或内容)写到本地
+     * 将远程链接内容抓取并写到本地文件
      *
-     * @param  string  $url  远程地址
-     * @param  string  $saveFile  保存在服务器上的文件名(e.g. /root/a/b.jpg)
-     * @return bool 当返回为true时，代表成功，反之，为失败
+     * 安全约束：仅允许 http/https 远程地址（拒绝 file://、gopher:// 等危险协议）；
+     * 拒绝把内容写入 .php/.phtml/.phar/.sh 等可执行脚本扩展名，落盘后强制 0644 权限；
+     * 目标目录不存在时自动创建。请求失败时不产生或覆盖本地文件。
+     *
+     * @param  string  $url       远程地址（仅 http/https）
+     * @param  string  $saveFile  本地保存路径，如 /tmp/download/a.jpg
+     * @return bool 成功返回 true，失败返回 false
      */
     public function putFileFromUrlContent(string $url, string $saveFile): bool
     {
+        $url = trim($url);
+        if ($url === '' || str_contains($url, "\0") || str_contains($saveFile, "\0")
+            || preg_match('#^https?://#i', $url) !== 1) {
+            return false;
+        }
+        $dangerousExt = ['php', 'phtml', 'php3', 'php4', 'php5', 'php7', 'php8', 'phar', 'cgi', 'pl', 'sh', 'bash', 'exe', 'asp', 'aspx', 'jsp', 'htaccess'];
+        $ext = strtolower(pathinfo($saveFile, PATHINFO_EXTENSION));
+        if (in_array($ext, $dangerousExt, true)) {
+            return false;
+        }
+        $parent = dirname($saveFile);
+        if (! is_dir($parent) && ! @mkdir($parent, 0755, true) && ! is_dir($parent)) {
+            return false;
+        }
+
         // 设置运行时间为无限制
         set_time_limit(0);
         // 前一次请求结束后句柄会被置空，这里必须先初始化，否则 curl_setopt(null) 抛 TypeError
         $this->initCurl();
-        $url = trim($url);
-        // 设置你需要抓取的URL
         curl_setopt($this->ch, CURLOPT_URL, $url);
-        // 设置header
         curl_setopt($this->ch, CURLOPT_HEADER, 0);
-        // 运行cURL，请求网页
         $file = curl_exec($this->ch);
+        $status = (int) curl_getinfo($this->ch, CURLINFO_HTTP_CODE);
         // 断开句柄引用（curl_close 自 PHP 8.0 起无作用，8.5 起弃用）
         $this->ch = null;
-        // 将文件写入获得的数据
-        $write = @fopen($saveFile, 'w');
-        if (! $write) {
+        if ($file === false || $status < 200 || $status >= 300) {
             return false;
         }
-        // 无论写入是否成功都必须关闭句柄：原实现在 fwrite 失败时提前 return，造成句柄泄漏。
+        // 将文件写入获得的数据
+        $write = @fopen($saveFile, 'wb');
+        if ($write === false) {
+            return false;
+        }
         try {
-            // curl_exec 失败时 $file 为 false，不应写入。
-            // fwrite 返回 0 表示写入 0 字节（空响应，合法），只有严格 false 才算失败，
-            // 原写法 `! fwrite(...)` 会把空响应误判为写入错误。
-            if ($file === false || fwrite($write, $file) === false) {
+            if (fwrite($write, $file) === false) {
                 return false;
             }
         } finally {
             fclose($write);
         }
+        @chmod($saveFile, 0644); // 落盘文件不可执行
 
         return true;
     }

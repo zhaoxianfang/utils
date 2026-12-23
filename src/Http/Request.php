@@ -182,7 +182,7 @@ class Request
      */
     private function isUrlEncodedString(mixed $str): bool
     {
-        if (empty($str) || ! is_string($str)) {
+        if (empty($str) || ! is_string($str) || str_contains($str, "\0")) {
             return false;
         }
         parse_str($str, $result);
@@ -227,7 +227,7 @@ class Request
         $type = 'raw';
 
         if ($this->isUrlEncodedString($rawInput)) {
-            // 判断 $rawInput 是否为
+            // isUrlEncodedString() 已排除 NUL 字节，PHP 8.6 下 parse_str 安全
             parse_str($rawInput, $form);
             $data = is_array($form) ? $form : [];
         }

@@ -123,6 +123,10 @@ class Env
         // 注意：不能使用 `??` 链直接串联 getenv()，因为 getenv() 在变量未设置时返回 false，
         // 而 `??` 只对 null/未定义生效，会把 false 当作“有值”从而短路后面真实的 $_ENV/$_SERVER 来源。
         // 这里逐层判断，显式把 getenv() 的 false 视为“未设置”。
+        // PHP 8.6 起 getenv() 遇 NUL 字节抛 ValueError
+        if (str_contains($key, "\0")) {
+            return $default;
+        }
         $value = self::$variables[$key] ?? null;
 
         if ($value === null) {
@@ -246,7 +250,13 @@ class Env
      */
     public static function set(string $key, mixed $value): void
     {
+        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_.\-]*$/', $key)) {
+            throw new InvalidArgumentException("非法的环境变量名: {$key}");
+        }
         $str = (string) $value;
+        if (str_contains($str, "\0")) {
+            throw new InvalidArgumentException("环境变量 {$key} 的值不能包含 NUL 字符");
+        }
         self::$variables[$key] = $str;
         putenv("{$key}={$str}");
         $_ENV[$key] = $str;

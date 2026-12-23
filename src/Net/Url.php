@@ -101,8 +101,9 @@ final class Url
         $instance->password = $parts['pass'] ?? null;
 
         if (isset($parts['query'])) {
+            // PHP 8.6 起 parse_str() 遇 NUL 字节抛 ValueError，提前移除非法字符
             $query = [];
-            parse_str($parts['query'], $query);
+            parse_str(str_replace("\0", '', $parts['query']), $query);
             $instance->query = $query;
         }
 

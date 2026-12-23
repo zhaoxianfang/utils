@@ -222,10 +222,18 @@ class ReviewFixesTest extends TestCase
         mkdir($dir, 0o777, true);
 
         try {
-            // 合法图片扩展名应返回写入路径
-            $png = 'data:image/png;base64,' . base64_encode('fake-png-bytes');
+            // 合法 1x1 PNG 应返回写入路径
+            $realPng = base64_decode(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lV8AAAAASUVORK5CYII=',
+                true
+            );
+            $png = 'data:image/png;base64,' . base64_encode($realPng);
             $result = base64_to_image($png, $dir);
             Assert::true(is_string($result) && $result !== '', '合法图片应写入成功');
+
+            // 伪装成 png 的非图片内容必须被拒绝（防伪造图片马）
+            $fakePng = 'data:image/png;base64,' . base64_encode('fake-png-bytes');
+            Assert::false(base64_to_image($fakePng, $dir), '伪造 PNG 内容必须被拒绝');
 
             // 伪装成 php 的「图片」必须被拒绝
             $php = 'data:image/php;base64,' . base64_encode('<?php echo 1;');

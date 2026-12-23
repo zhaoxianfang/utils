@@ -132,6 +132,11 @@ class File
         $filePath = self::normalizePath($filePath);
         $directory = dirname($filePath);
 
+        // 拒绝通过符号链接写入任意位置（防止 symlink 攻击）
+        if (is_link($filePath)) {
+            throw new RuntimeException(sprintf('拒绝写入符号链接: "%s"', $filePath));
+        }
+
         // 确保目录存在
         if (!is_dir($directory)) {
             self::createDirectory($directory);
@@ -143,11 +148,17 @@ class File
             $flags |= LOCK_EX; // 序列化数据时自动加锁
         }
 
+        $existed = file_exists($filePath);
         // 写入文件内容
         $result = file_put_contents($filePath, (string)$content, $flags);
 
         if ($result === false) {
             throw new RuntimeException(sprintf('文件创建失败: "%s"', $filePath));
+        }
+
+        // 新建文件统一 0644（可访问不可执行），已有文件保留其权限
+        if (!$existed) {
+            @chmod($filePath, 0644);
         }
 
         return true;
@@ -391,71 +402,44 @@ class File
     }
 
     /**
-     * 文件上传处理 - 安全处理文件上传
+     * 文件上传处理（委托 Security\UploadGuard 统一执行安全校验）
      *
-     * @param array $uploadFile $_FILES数组中的文件项
-     * @param string $targetDirectory 目标目录
-     * @param string|null $newFilename 新文件名，不指定则使用原文件名
-     * @param array $allowedTypes 允许的文件类型MIME数组
-     * @param int $maxSize 最大文件大小（字节），0表示不限制
-     * @return array 上传结果信息
+     * 校验链：UPLOAD_ERR_OK → is_uploaded_file() → 真实大小复核 → 文件名净化 →
+     * 危险扩展名黑名单 → finfo 真实 MIME 白名单 → 脚本特征/图片头扫描 →
+     * 随机文件名落盘 → chmod 0644（可读不可执行）。
+     *
+     * @param  array       $uploadFile       $_FILES 数组中的单个文件项
+     * @param  string      $targetDirectory  目标目录
+     * @param  string|null $newFilename      指定安全文件名；为 null 时默认使用随机文件名，
+     *                                       可在 $options 中传 ['randomize' => false] 保留净化后的原名
+     * @param  array       $allowedTypes     允许的 finfo 真实 MIME 白名单（空数组表示不额外限制）
+     * @param  int         $maxSize          最大字节数；0 表示使用 UploadGuard 默认上限 20MB
+     * @param  array       $options          透传给 UploadGuard::move() 的额外选项，如
+     *                                       allowed_extensions、randomize、check_content、mode
+     * @return array{success:bool,path:string,filename:string,size:int,original_name:string,mime_type:string}
+     * @throws RuntimeException 任一安全校验失败时抛出
      */
-    public static function uploadFile(array $uploadFile, string $targetDirectory, ?string $newFilename = null, array $allowedTypes = [], int $maxSize = 0): array
+    public static function uploadFile(array $uploadFile, string $targetDirectory, ?string $newFilename = null, array $allowedTypes = [], int $maxSize = 0, array $options = []): array
     {
-        // 检查上传错误
-        if ($uploadFile['error'] !== UPLOAD_ERR_OK) {
-            throw new RuntimeException(
-                self::UPLOAD_ERRORS[$uploadFile['error']] ?? sprintf('未知上传错误: %d', $uploadFile['error'])
-            );
+        if ($allowedTypes !== []) {
+            $options['allowed_mimes'] = $allowedTypes;
         }
-
-        // 检查文件是否通过HTTP POST上传
-        if (!is_uploaded_file($uploadFile['tmp_name'])) {
-            throw new RuntimeException('文件不是通过HTTP POST上传的');
+        if ($maxSize > 0) {
+            $options['max_size'] = $maxSize;
         }
-
-        // 检查文件大小
-        if ($maxSize > 0 && $uploadFile['size'] > $maxSize) {
-            throw new RuntimeException(sprintf('文件大小超过限制: %s > %s',
-                self::formatSize($uploadFile['size']),
-                self::formatSize($maxSize)
-            ));
+        if ($newFilename !== null && $newFilename !== '') {
+            $options['filename'] = $newFilename;
+            $options['randomize'] = false;
         }
-
-        // 检查文件类型
-        if (!empty($allowedTypes)) {
-            $finfo = finfo_open(FILEINFO_MIME_TYPE);
-            $mimeType = finfo_file($finfo, $uploadFile['tmp_name']);
-            finfo_close($finfo);
-
-            if (!in_array($mimeType, $allowedTypes, true)) {
-                throw new RuntimeException(sprintf('不允许的文件类型: %s', $mimeType));
-            }
-        }
-
-        // 创建目标目录
-        self::createDirectory($targetDirectory);
-
-        // 生成目标文件名：使用 basename() 剥离用户可控文件名中的目录部分，
-        // 防止通过 "../../evil.php" 之类的名称将文件写到目标目录之外（路径穿越）。
-        $filename = basename((string) ($newFilename ?? $uploadFile['name']));
-        if ($filename === '') {
-            throw new RuntimeException('非法的目标文件名');
-        }
-        $targetPath = self::normalizePath($targetDirectory . DIRECTORY_SEPARATOR . $filename);
-
-        // 移动上传文件
-        if (!move_uploaded_file($uploadFile['tmp_name'], $targetPath)) {
-            throw new RuntimeException(sprintf('文件移动失败: "%s"', $targetPath));
-        }
+        $result = \zxf\Utils\Security\UploadGuard::move($uploadFile, $targetDirectory, $options);
 
         return [
             'success' => true,
-            'path' => $targetPath,
-            'filename' => $filename,
-            'size' => $uploadFile['size'],
-            'original_name' => $uploadFile['name'],
-            'mime_type' => $uploadFile['type'] ?? 'unknown'
+            'path' => $result['path'],
+            'filename' => $result['filename'],
+            'size' => $result['size'],
+            'original_name' => $result['original_name'],
+            'mime_type' => $result['mime'], // 返回 finfo 真实 MIME，不再回显客户端伪造的 type
         ];
     }
 
@@ -509,19 +493,26 @@ class File
             throw new RuntimeException(sprintf('下载文件不存在: "%s"', $filePath));
         }
 
-        if (!is_readable($filePath)) {
-            throw new RuntimeException(sprintf('文件不可读: "%s"', $filePath));
+        if (!is_readable($filePath) || is_link($filePath)) {
+            throw new RuntimeException(sprintf('文件不可读或为符号链接: "%s"', $filePath));
         }
 
-        // 设置HTTP头
+        $size = filesize($filePath);
+        if ($size === false) {
+            throw new RuntimeException(sprintf('无法获取文件大小: "%s"', $filePath));
+        }
+        $safeName = self::sanitizeDownloadName($downloadName ?? basename($filePath));
+
+        // 设置HTTP头（nosniff 阻止浏览器按 HTML/SVG 解释下载内容，filename* 兼容中文名）
         header('Content-Description: File Transfer');
         header('Content-Type: application/octet-stream');
-        header('Content-Disposition: attachment; filename="' . self::sanitizeDownloadName($downloadName ?? basename($filePath)) . '"');
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Disposition: attachment; filename="' . $safeName . '"; filename*=UTF-8\'\'' . rawurlencode($safeName));
         header('Content-Transfer-Encoding: binary');
         header('Expires: 0');
         header('Cache-Control: must-revalidate');
         header('Pragma: public');
-        header('Content-Length: ' . filesize($filePath));
+        header('Content-Length: ' . $size);
 
         // 清空输出缓冲区
         if (ob_get_length()) {
@@ -552,8 +543,11 @@ class File
     {
         $filePath = self::normalizePath($filePath);
 
-        if (!is_file($filePath)) {
-            throw new RuntimeException(sprintf('下载文件不存在: "%s"', $filePath));
+        if (!is_file($filePath) || is_link($filePath)) {
+            throw new RuntimeException(sprintf('下载文件不存在或为符号链接: "%s"', $filePath));
+        }
+        if (!is_readable($filePath)) {
+            throw new RuntimeException(sprintf('下载文件不可读: "%s"', $filePath));
         }
 
         $fileSize = filesize($filePath);
@@ -587,8 +581,10 @@ class File
         }
 
         // 设置HTTP头
+        $safeName = self::sanitizeDownloadName($downloadName);
         header('Content-Type: application/octet-stream');
-        header('Content-Disposition: attachment; filename="' . self::sanitizeDownloadName($downloadName) . '"');
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Disposition: attachment; filename="' . $safeName . '"; filename*=UTF-8\'\'' . rawurlencode($safeName));
         header('Accept-Ranges: bytes');
 
         if ($range !== null) {
@@ -740,9 +736,15 @@ class File
             self::createDirectory($destinationDir);
         }
 
+        // 拒绝通过已存在的符号链接写入目标，防止任意文件覆盖
+        if (is_link($destination)) {
+            throw new RuntimeException(sprintf('目标为符号链接，拒绝覆盖: "%s"', $destination));
+        }
+
         if (!copy($source, $destination)) {
             throw new RuntimeException(sprintf('文件复制失败: 从 "%s" 到 "%s"', $source, $destination));
         }
+        @chmod($destination, 0644);
 
         return true;
     }
@@ -805,8 +807,11 @@ class File
             throw new RuntimeException(sprintf('源路径不存在: "%s"', $source));
         }
 
-        if (file_exists($destination) && !$overwrite) {
+        if ((file_exists($destination) || is_link($destination)) && !$overwrite) {
             throw new RuntimeException(sprintf('目标路径已存在: "%s"', $destination));
+        }
+        if (is_link($destination)) {
+            throw new RuntimeException(sprintf('目标为符号链接，拒绝写入: "%s"', $destination));
         }
 
         $destinationDir = dirname($destination);
@@ -836,7 +841,7 @@ class File
     {
         $path = self::normalizePath($path);
 
-        if (!file_exists($path)) {
+        if (!file_exists($path) && !is_link($path)) {
             return true;
         }
 
@@ -892,6 +897,10 @@ class File
         if (!is_dir($directory)) {
             return true;
         }
+        // 严禁删除文件系统根目录、当前目录或符号链接指向的目录
+        if (is_link($directory) || preg_match('#^(?:[A-Za-z]:)?[\\\\/]*$#', $directory) === 1 || $directory === '.') {
+            throw new RuntimeException(sprintf('拒绝删除根目录或符号链接: "%s"', $directory));
+        }
 
         $iterator = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
@@ -929,6 +938,9 @@ class File
 
         if (!is_dir($directory)) {
             throw new RuntimeException(sprintf('目录不存在: "%s"', $directory));
+        }
+        if (is_link($directory) || preg_match('#^(?:[A-Za-z]:)?[\\\\/]*$#', $directory) === 1 || $directory === '.') {
+            throw new RuntimeException(sprintf('拒绝清空根目录或符号链接: "%s"', $directory));
         }
 
         $iterator = new RecursiveIteratorIterator(
@@ -1360,7 +1372,8 @@ class File
         $previousState = self::createFileIndex($directory, true);
 
         while (true) {
-            sleep($interval);
+            // PHP 8.6 起 sleep() 超出 UINT_MAX 抛 ValueError，钳制到 1 小时以内
+            sleep(max(0, min(3600, $interval)));
 
             $currentState = self::createFileIndex($directory, true);
             $changes = [];
@@ -1632,19 +1645,24 @@ class File
     }
 
     /**
-     * 解压缩文件 - 解压ZIP文件
+     * 解压缩文件 - 解压ZIP文件（含 Zip Slip、危险后缀、符号链接与压缩包炸弹防护）
      *
-     * @param string $zipPath ZIP文件路径
+     * @param string $zipPath  ZIP文件路径
      * @param string $extractTo 解压目标目录
+     * @param array  $options  可选安全配置：
+     *                         - deny_dangerous_ext: 是否拒绝脚本/可执行文件条目（默认 true）
+     *                         - allowed_extensions: 允许的扩展名白名单（小写，不带点）
+     *                         - max_total_size: 解压后总字节上限（默认 512MB，0 表示不限制）
      * @return bool 解压成功返回true
+     * @throws RuntimeException 任一安全校验或解压失败时抛出
      */
-    public static function extractZip(string $zipPath, string $extractTo): bool
+    public static function extractZip(string $zipPath, string $extractTo, array $options = []): bool
     {
         $zipPath = self::normalizePath($zipPath);
         $extractTo = self::normalizePath($extractTo);
 
-        if (!is_file($zipPath)) {
-            throw new RuntimeException(sprintf('ZIP文件不存在: "%s"', $zipPath));
+        if (!is_file($zipPath) || is_link($zipPath)) {
+            throw new RuntimeException(sprintf('ZIP文件不存在或为符号链接: "%s"', $zipPath));
         }
 
         $zip = new ZipArchive();
@@ -1663,12 +1681,42 @@ class File
             }
             $target = rtrim($target, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
 
+            $denyDangerous = (bool) ($options['deny_dangerous_ext'] ?? true);
+            $allowedExt = $options['allowed_extensions'] ?? null;
+            $allowedExt = is_array($allowedExt) && $allowedExt !== []
+                ? array_map(static fn ($v): string => strtolower(ltrim((string) $v, '.')), $allowedExt)
+                : null;
+            $maxTotalSize = (int) ($options['max_total_size'] ?? 536870912);
+            $totalSize = 0;
+
             for ($i = 0; $i < $zip->numFiles; $i++) {
                 $name = $zip->getNameIndex($i);
                 if ($name === false) {
                     throw new RuntimeException(sprintf('无法读取压缩包内第 %d 个条目的名称', $i));
                 }
                 self::assertSafeEntryName($name, $target);
+
+                $stat = $zip->statIndex($i);
+                // 防御 ZIP 符号链接条目（Unix 模式 0120000）
+                if ($stat !== false && isset($stat['external_attributes'])) {
+                    $unixMode = ($stat['external_attributes'] >> 16) & 0170000;
+                    if ($unixMode === 0120000) {
+                        throw new RuntimeException(sprintf('压缩包包含符号链接条目，拒绝解压: "%s"', $name));
+                    }
+                }
+                if ($denyDangerous && \zxf\Utils\Security\UploadGuard::isDangerousExtension($name)) {
+                    throw new RuntimeException(sprintf('压缩包包含可执行或脚本文件，拒绝解压: "%s"', $name));
+                }
+                $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+                if ($allowedExt !== null && $ext !== '' && !in_array($ext, $allowedExt, true)) {
+                    throw new RuntimeException(sprintf('压缩包包含不允许的扩展名 "%s": "%s"', $ext, $name));
+                }
+                if ($stat !== false && isset($stat['size'])) {
+                    $totalSize += (int) $stat['size'];
+                    if ($maxTotalSize > 0 && $totalSize > $maxTotalSize) {
+                        throw new RuntimeException('压缩包解压后总大小超过安全上限，疑似压缩包炸弹');
+                    }
+                }
             }
 
             if (!$zip->extractTo($extractTo)) {
@@ -1690,9 +1738,10 @@ class File
      */
     private static function assertSafeEntryName(string $name, string $target): void
     {
-        // 绝对路径条目（"/etc/passwd"、"C:\windows"）：不同 PHP/libzip 版本对这类
+        // 绝对路径条目（"/etc/passwd"、"C:\windows"）与 NUL 字节：不同 PHP/libzip 版本对这类
         // 条目的处理并不一致，直接拒绝最安全。
-        if ($name === '' || str_starts_with($name, '/') || str_starts_with($name, '\\')
+        if ($name === '' || str_contains($name, "\0")
+            || str_starts_with($name, '/') || str_starts_with($name, '\\')
             || preg_match('#^[A-Za-z]:#', $name) === 1) {
             throw new RuntimeException(sprintf('压缩包内含非法条目名，拒绝解压以防路径穿越: "%s"', $name));
         }
@@ -1895,15 +1944,29 @@ class File
     public static function safeWrite(string $filePath, string $content): bool
     {
         $filePath = self::normalizePath($filePath);
-        $tempFile = $filePath . '.tmp';
-
-        if (file_put_contents($tempFile, $content, LOCK_EX) === false) {
-            throw new RuntimeException(sprintf('临时文件写入失败: "%s"', $tempFile));
+        $directory = dirname($filePath);
+        if (!is_dir($directory) && !@mkdir($directory, 0755, true) && !is_dir($directory)) {
+            throw new RuntimeException(sprintf('目标目录创建失败: "%s"', $directory));
+        }
+        if (is_link($filePath)) {
+            throw new RuntimeException(sprintf('拒绝写入符号链接: "%s"', $filePath));
         }
 
-        if (!rename($tempFile, $filePath)) {
-            unlink($tempFile);
-            throw new RuntimeException(sprintf('文件重命名失败: "%s"', $filePath));
+        // 临时文件使用随机后缀，避免固定 ".tmp" 被并发写或符号链接抢注
+        $tempFile = $filePath . '.' . bin2hex(random_bytes(8)) . '.tmp';
+        try {
+            if (file_put_contents($tempFile, $content, LOCK_EX) === false) {
+                throw new RuntimeException(sprintf('临时文件写入失败: "%s"', $tempFile));
+            }
+            @chmod($tempFile, 0644);
+
+            if (!rename($tempFile, $filePath)) {
+                throw new RuntimeException(sprintf('文件重命名失败: "%s"', $filePath));
+            }
+        } finally {
+            if (file_exists($tempFile)) {
+                @unlink($tempFile);
+            }
         }
 
         return true;
@@ -2038,7 +2101,9 @@ class File
      */
     private static function sanitizeDownloadName(string $name): string
     {
-        $name = str_replace(["\r", "\n", '"', '\\'], '', $name);
+        // 移除全部控制字符（含 NUL/CR/LF）与可截断响应头的引号、斜杠
+        $name = preg_replace('/[\x00-\x1F\x7F"\\\\\/]/', '', $name) ?? '';
+        $name = ltrim($name, '.');
 
         return $name !== '' ? $name : 'download';
     }
@@ -2051,6 +2116,10 @@ class File
      */
     private static function normalizePath(string $path): string
     {
+        // PHP 8.5+ 文件函数遇到 NUL 字节会抛 ValueError，这里提前转为语义清晰的 RuntimeException
+        if (str_contains($path, "\0")) {
+            throw new RuntimeException('文件路径包含非法 NUL 字节');
+        }
         // 替换路径分隔符
         $path = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $path);
 
@@ -2113,20 +2182,27 @@ class File
         $normalized = [];
 
         foreach ($files as $key => $file) {
+            if (! is_array($file) || ! isset($file['name'])) {
+                continue;
+            }
             if (is_array($file['name'])) {
                 // 多文件上传的情况
                 foreach ($file['name'] as $index => $name) {
                     $normalized[] = [
                         'name' => $name,
-                        'type' => $file['type'][$index],
-                        'tmp_name' => $file['tmp_name'][$index],
-                        'error' => $file['error'][$index],
-                        'size' => $file['size'][$index],
+                        'type' => $file['type'][$index] ?? null,
+                        'tmp_name' => $file['tmp_name'][$index] ?? null,
+                        'error' => $file['error'][$index] ?? UPLOAD_ERR_NO_FILE,
+                        'size' => $file['size'][$index] ?? 0,
                         'index' => $index
                     ];
                 }
             } else {
                 // 单文件上传的情况
+                $file['type'] ??= null;
+                $file['tmp_name'] ??= null;
+                $file['error'] ??= UPLOAD_ERR_NO_FILE;
+                $file['size'] ??= 0;
                 $file['index'] = 0;
                 $normalized[] = $file;
             }
@@ -2190,8 +2266,11 @@ class File
         $target = self::normalizePath($target);
         $link = self::normalizePath($link);
 
-        if (file_exists($link)) {
+        if (file_exists($link) || is_link($link)) {
             throw new RuntimeException(sprintf('链接已存在: "%s"', $link));
+        }
+        if (\zxf\Utils\Security\UploadGuard::isDangerousExtension($link)) {
+            throw new RuntimeException(sprintf('禁止创建危险扩展名的链接: "%s"', $link));
         }
 
         return symlink($target, $link);
@@ -2219,8 +2298,11 @@ class File
             throw new RuntimeException(sprintf('目标文件不存在: "%s"', $target));
         }
 
-        if (file_exists($link)) {
+        if (file_exists($link) || is_link($link)) {
             throw new RuntimeException(sprintf('链接已存在: "%s"', $link));
+        }
+        if (\zxf\Utils\Security\UploadGuard::isDangerousExtension($link)) {
+            throw new RuntimeException(sprintf('禁止创建危险扩展名的链接: "%s"', $link));
         }
 
         return link($target, $link);

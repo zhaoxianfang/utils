@@ -140,7 +140,8 @@ class Qq extends Gateway
      */
     protected function parseToken($token)
     {
-        parse_str($token, $data);
+        // PHP 8.6 起 parse_str() 遇 NUL 字节抛 ValueError
+        parse_str(str_replace("\0", '', (string) $token), $data);
         if (isset($data['access_token'])) {
             return $data;
         } else {

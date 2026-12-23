@@ -353,7 +353,7 @@ final class Arr
      * 按回调结果（或字段）对数组去重
      *
      * 为避免 O(n^2) 的逐项比较，按去重键计算 Hash 后做 O(1) 判重。
-     * 对象用 spl_object_hash、数组用序列化 md5、标量用「类型:值」作为哈希键。
+     * 对象用 spl_object_id（PHP 8.6 起 spl_object_hash 已弃用）、数组用序列化 md5、标量用「类型:值」作为哈希键。
      *
      * @param array $array 源数组
      * @param int|string|callable|null $key 去重依据的字段名/键名或回调，null 表示按元素本身
@@ -370,7 +370,7 @@ final class Arr
             $value = is_callable($key) ? $key($item) : u_data_get($item, $key);
             // 用哈希键去重，将 O(n^2) 的 in_array 比较降为 O(1)
             if (is_object($value)) {
-                $hash = 'obj:' . spl_object_hash($value);
+                $hash = 'obj:' . spl_object_id($value);
             } elseif (is_array($value)) {
                 $hash = 'arr:' . md5(serialize($value));
             } else {

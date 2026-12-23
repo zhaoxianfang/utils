@@ -26,6 +26,11 @@ class Path
      */
     public static function join(string ...$paths): string
     {
+        foreach ($paths as $p) {
+            if (str_contains($p, "\0")) {
+                throw new \InvalidArgumentException('路径片段包含非法 NUL 字节');
+            }
+        }
         if ($paths === []) {
             return '';
         }
@@ -63,6 +68,9 @@ class Path
      */
     public static function normalize(string $path): string
     {
+        if (str_contains($path, "\0")) {
+            throw new \InvalidArgumentException('路径包含非法 NUL 字节');
+        }
         $prefix = '';
         if (str_contains($path, '://')) {
             [$prefix, $path] = explode('://', $path, 2);

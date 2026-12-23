@@ -86,7 +86,8 @@ class DSNConfigurator
         }
 
         if (isset($config['query'])) {
-            parse_str($config['query'], $config['query']);
+            // PHP 8.6 起 parse_str() 遇 NUL 字节抛 ValueError
+            parse_str(str_replace("\0", '', (string) $config['query']), $config['query']);
         }
 
         return $config;

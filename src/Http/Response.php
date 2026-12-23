@@ -366,7 +366,7 @@ class Response
             // 获取文件信息
             $finfo = finfo_open(FILEINFO_MIME_TYPE);
             $mediaType = finfo_file($finfo, $imagePath);
-            finfo_close($finfo);
+            // PHP 8.5 起 finfo_close() 已弃用，断开引用交由 GC 释放即可
             // 设置正确的头信息
             header('Content-Type: '.$mediaType);
             ob_clean();
