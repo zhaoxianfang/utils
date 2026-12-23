@@ -108,6 +108,7 @@ Retry::make(fn () => fetchRemote())
 | `Net` | `Ip` `Url` `Domain` | 网络：IP 计算与 CIDR、URL 解析构建、域名与 WHOIS |
 | `Str` | `StringHelper` `Str` | 字符串：命名风格转换、脱敏、相似度、slug |
 | `Files` | `File` `Path` `CSV` `Archive` | 文件：读写遍历、路径处理、CSV 流式读写、ZIP 压缩解压 |
+| `Office` | `Excel` `Word` `Detector` `FileGuard` | Office 文档：xlsx/xls/csv 读写、docx 读写（WPS / Microsoft Office 双厂商兼容）、结构级文件类型判定、DDE/危险公式安全闸、落盘文件守卫（可访问不可执行） |
 | `Cache` | `MemoryCache` `FileCache` | 缓存：带 TTL 与标签的内存缓存、文件缓存 |
 | `Crypto` | `AES` `RSA` `ECC` `JWT` `Hash` `Password` `Base64` `Random` | 加密解密与非对称算法 |
 | `Http` | `Curl` `Request` `Response` | HTTP 客户端与请求/响应封装 |
@@ -416,6 +417,80 @@ $files = Archive::open($zip, false)->extractTo('/tmp/dest');
 ```
 
 > 解压前会逐个校验条目名，禁止 `..`、绝对路径与盘符逃出目标目录（防 Zip Slip）。
+
+---
+
+### Office — Excel / Word 文档读写
+
+```php
+use zxf\Utils\Office\Excel\Excel;
+use zxf\Utils\Office\Word\Word;
+
+// Excel：xlsx / xlsm / csv（含 WPS DISPIMG 单元格内嵌图片），低内存流式读取
+$data = Excel::read('/tmp/report.xlsx');                      // 结构化全量
+$rows = Excel::rows('/tmp/report.xlsx', 'Sheet1');            // 单表行数组
+foreach (Excel::iterate('/tmp/huge.xlsx') as $row) { ... }    // 生成器逐行（大文件）
+Excel::write('/tmp/out.xlsx', ['Sheet1' => $rows]);           // 返回实际落盘路径
+return Excel::download('报表.xlsx', ['Sheet1' => $rows]);     // 框架响应对象
+
+// Word：docx / docm（WPS 文字 与 Microsoft Office 双厂商实证兼容），
+// 段落/表格/图片/样式/页眉页脚/多分节/批注/目录域全家桶
+Word::write('/tmp/doc.docx', [
+    ['type' => 'heading', 'text' => '季度报告', 'level' => 1],
+    ['type' => 'paragraph', 'text' => '正文内容'],
+    ['type' => 'table', 'rows' => [['指标', '数值'], ['营收', '1,480 万']], 'header' => true],
+], ['page' => ['size' => 'A4'], 'footer' => ['page_number' => 'X/Y']]);
+$text = Word::text('/tmp/doc.docx');                          // 全文纯文本
+$imgList = Word::images('/tmp/doc.docx', '/tmp/out');         // 图片提取落盘
+
+// 文件类型判定（不信任扩展名，按 ZIP 中央目录/魔数做结构级检测）
+use zxf\Utils\Office\Detector;
+use zxf\Utils\Office\FileCleaner;
+use zxf\Utils\Office\FileGuard;
+
+Word::isWord('/tmp/mystery.bin');              // 内容是真 docx → true（扩展名无所谓）
+Excel::isExcel('/tmp/lies.xlsx.doc');          // 内容是 xlsx → true（伪造扩展名照样识破）
+$info = Detector::detect('/tmp/upload.tmp');    // ['kind'=>'docm','encrypted'=>false,'obfuscated'=>false,...]
+if (in_array($info['kind'], ['docx', 'docm'], true)) { ... }  // 精细分发（含宏区分）
+
+// 便捷高级入口（v1.3 Word / v2.2 Excel）
+Word::write('/tmp/报告.docx', $blocks, [        // 封面 + 水印 + 罗马页码一行式
+    'cover' => ['title' => '季度经营分析报告'],
+    'watermark' => '机密',
+    'page' => ['number_format' => 'upperRoman'],
+]);
+Excel::quick('/tmp/订单.xlsx', $rows);          // 零配置：表头样式+auto列宽+筛选+冻结
+Excel::write('/tmp/汇总.xlsx', Excel::pivot(    // 明细分组聚合（sum/count/avg/max/min）
+    $rows, ['客户'], ['总金额' => ['column' => '金额', 'func' => 'sum']]));
+
+// 嵌入附件与细粒度解析（v1.4 Word / v2.3 Excel）
+$wordExport = new \zxf\Utils\Office\Word\Export;
+$wordExport->addHeading('合同附件', 1)->addAttachment('/data/合同.pdf')->save('/data/带附件.docx');
+$wordData = Word::read('/data/带附件.docx', ['attachments' => true, 'attachment_binary' => true]);
+\zxf\Utils\Office\Excel\Export::make()->addSheet('附件', [['编号','附件'],[1,null]])
+    ->addAttachment('B2', '/data/合同.pdf')->save('/data/带附件.xlsx');
+$attList = \zxf\Utils\Office\Excel\Import::attachments('/data/带附件.xlsx');
+
+// 代码文件过滤 + 落盘安全（两侧 save() 自动接入）：只可读、不可执行
+Detector::isCodeFile('/app/shell.php');          // true：代码/脚本文件预筛，绝不进入 Office 解析链
+FileGuard::protectUploadDir('/data/www/storage/exports'); // .htaccess 禁脚本执行 + nginx 片段
+FileCleaner::register('/data/www/storage/exports', [      // 过期/超额文件自动清理
+    'max_age' => 86400, 'max_files' => 500, 'max_bytes' => 524288000,
+]);
+
+// 零临时文件直出下载：由数据纯内存生成 docx / xlsx / csv，直接输出到浏览器
+Word::download('报告.docx', [['type' => 'paragraph', 'text' => '纯内存生成']])->send();
+Excel::download('报表.xlsx', ['销售' => [['地区', '金额'], ['华东', 1280.5]]])->send();
+```
+
+> **超级详细文档（英文文件名 / 中文正文，避免 Composer 分发乱码）**：[`Word/docs/00-quick-navigation.md`](src/Office/Word/docs/00-quick-navigation.md)
+> 与 [`Excel/docs/00-quick-navigation.md`](src/Office/Excel/docs/00-quick-navigation.md)
+> 全量枚举每个参数、每个配置项、每个方法、每个返回字段与分层示例。
+> 精简手册见 [`src/Office/Excel/README.md`](src/Office/Excel/README.md) 与
+> [`src/Office/Word/README.md`](src/Office/Word/README.md)（含双厂商差异实证对照、
+> WPS 单元格内嵌图片 `workbook.xml.rels` 私有关系说明、安全策略与可运行 `examples.php`）。
+> 上传入口建议先用 `Detector::isCodeFile()` / `Detector::detect()` /
+> `Word::isWord()` / `Excel::isExcel()` 做预筛与结构级判定，再分发到对应读取器。
 
 ---
 

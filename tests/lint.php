@@ -61,7 +61,8 @@ foreach ($phpFiles as $file) {
         continue;
     }
 
-    $head = (string) file_get_contents($file, false, null, 0, 2000);
+    // 头部窗口 8KB：类文件顶部 docblock 可达数 KB，2KB 窗口会误报 declare 缺失
+    $head = (string) file_get_contents($file, false, null, 0, 8000);
 
     if (! str_contains($head, 'declare(strict_types=1)')) {
         $missingStrict[] = $file;

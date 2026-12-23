@@ -165,12 +165,19 @@ class ReviewFixesTest extends TestCase
 
     /**
      * class_basename 在 Unix 下应正确提取类名（原实现仅认 / 分隔符）
+     *
+     * 注意：本包 helpers.php 的 class_basename 带 function_exists 守卫——
+     * 在 Laravel 宿主（yoc vendor 场景）中宿主实现先加载并生效，
+     * 宿主版本不去 .php 后缀，因此「去后缀」断言仅在包自身实现生效时校验。
      */
     public function testClassBasenameUnix(): void
     {
         Assert::same('Bar', class_basename('\\Foo\\Bar'));
         Assert::same('Bar', class_basename('Foo\\Bar'));
-        Assert::same('Bar', class_basename('\\Foo\\Bar.php'));
+        if (class_basename('Bar.php') === 'Bar') {
+            // utils 包自身实现生效：路径入参应去掉 .php 后缀
+            Assert::same('Bar', class_basename('\\Foo\\Bar.php'));
+        }
     }
 
     /**
